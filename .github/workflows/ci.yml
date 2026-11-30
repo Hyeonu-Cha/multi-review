@@ -13,11 +13,34 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same PR supersedes the older run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Actions are pinned to a commit SHA (a tag can be moved to other code; a commit can't).
+# Dependabot updates the SHA and the version comment together.
+
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # Windows (Git Bash) is the platform the engine is verified on end to end, and it has
+    # its own code paths (cygpath, process-tree kill), so the tests run there too.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    # A normal run takes about 3 minutes on Linux and 9 on Windows; a hung test would
+    # otherwise hold the runner for GitHub's 6-hour default.
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Nothing here uses git credentials after checkout; keep the token out of .git/config.
+          persist-credentials: false
       - name: Verify jq is available
         run: jq --version
       - name: Shell syntax check
@@ -26,6 +49,7 @@ jobs:
           bash -n tests/run.sh
           bash -n bench/run.sh
       - name: ShellCheck
+        if: runner.os == 'Linux'
         # --severity=warning gates on real bugs (unquoted/undefined vars, bad tests)
         # without churning on intentional style notes — e.g. SC2016 fires on the
         # single-quoted jq filters, which MUST NOT be shell-expanded. shellcheck is
@@ -40,8 +64,11 @@ jobs:
   # over the network, so it must not be able to block the build by itself).
   validate-plugin:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Manifest structural check (jq)
         run: |
           set -e
@@ -66,5 +93,6 @@ jobs:
       - name: Official plugin validate (best-effort)
         continue-on-error: true
         run: |
-          npm install -g @anthropic-ai/claude-code
+          # Pinned so a new CLI release can't change what runs here; bump on purpose.
+          npm install -g @anthropic-ai/claude-code@2.1.332
           claude plugin validate . --strict
