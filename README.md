@@ -1,6 +1,6 @@
 # multi-review
 
-[![CI](https://github.com/Hyeonu-Cha/multi-review/actions/workflows/ci.yml/badge.svg)](https://github.com/Hyeonu-Cha/multi-review/actions/workflows/ci.yml) [![tests](https://img.shields.io/badge/tests-passing-brightgreen)](tests/run.sh) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![version](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2FHyeonu-Cha%2Fmulti-review%2Fmain%2F.claude-plugin%2Fplugin.json&query=%24.version&label=version&color=blue)](.claude-plugin/plugin.json)
+[![CI](https://github.com/Hyeonu-Cha/multi-review/actions/workflows/ci.yml/badge.svg)](https://github.com/Hyeonu-Cha/multi-review/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![version](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2FHyeonu-Cha%2Fmulti-review%2Fmain%2F.claude-plugin%2Fplugin.json&query=%24.version&label=version&color=blue)](.claude-plugin/plugin.json)
 
 Multi-CLI code review. multi-review fans a PR diff out to several AI-CLI reviewers (Antigravity/`agy`, Codex, Copilot, Cursor) running **headlessly in parallel**, then **reconciles** their findings into one de-duplicated, severity-ranked review. Claude reviews through the `/multi-review` skill, in-session.
 
@@ -240,7 +240,7 @@ bash bench/run.sh    # ⚠ recall/precision benchmark: costs real quota on every
 
 The smoke tests run the engine against a **fake reviewer CLI**, with no real AI CLI, network or `gh` needed. They cover fan-out and findings capture, JSON salvage of fence- or prose-wrapped output, per-finding sanitization, finding grounding (canonical paths, evidence-based line relocation, `on_diff`/`introduced`), the static reviewer, related-file context, workspace collision, context budgets, non-integer env-knob coercion, the posting path (fake `gh`, including cap-after-dedupe on re-runs), and flag plumbing.
 
-CI (`.github/workflows/ci.yml`) runs these on every PR, plus `bash -n` syntax checks and `shellcheck --severity=warning` on all three scripts.
+CI (`.github/workflows/ci.yml`) runs these on every PR, on Linux and on Windows (Git Bash), plus `bash -n` syntax checks and `shellcheck --severity=warning` on all three scripts.
 
 </details>
 
@@ -258,7 +258,7 @@ It prints a per-reviewer hit/miss matrix with a **recall** row (planted bugs cau
 
 **Verified end to end, headless on Windows (Git Bash)** with the real reviewer CLIs: agy reviews as a background job and writes valid JSON findings; CRLF-safe config parsing; JSON-payload output; reconcile and console render; inline `--post`. Reviewers run their CLI's one-shot print mode and write findings to a file, so no terminal is needed, even for TTY-rendering CLIs like `agy`/Antigravity (which emit nothing to a pipe). Tune each reviewer's `cmd` per CLI, as non-interactive flags differ. The optional `--backend wezterm`/`tmux` live view spawns one pane per reviewer.
 
-The portable bash engine (fan-out, salvage, reconcile, posting) is exercised on Linux in CI (`bash tests/run.sh`, 18 smoke tests) and runs anywhere with bash ≥ 4, `jq` and `git`. The end-to-end "verified" claim above is specifically the Windows Git Bash path with the real reviewer CLIs.
+The portable bash engine (fan-out, salvage, reconcile, posting) is exercised on Linux and Windows Git Bash in CI (`bash tests/run.sh`, 41 smoke tests) and runs anywhere with bash ≥ 4, `jq` and `git`. The end-to-end "verified" claim above is specifically the Windows Git Bash path with the real reviewer CLIs.
 
 </details>
 
