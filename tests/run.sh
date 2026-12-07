@@ -159,7 +159,8 @@ args="$*"
 case "$args" in
   "pr diff"*)              cat "$FAKE_GH_DIFF";;
   *"--json title,body"*)   printf 'Title: fix div by zero\n\nintent body\n';;
-  *"--json headRefOid"*)   echo "$FAKE_GH_SHA";;
+  # FAKE_GH_SHA_FILE, when set, lets a test move the head mid-run (a push during the review)
+  *"--json headRefOid"*)   cat "${FAKE_GH_SHA_FILE:-}" 2>/dev/null || echo "$FAKE_GH_SHA";;
   *"--json url"*)          echo "";;   # no URL → snapshot falls back to working tree
   *"--json owner,name"*)   echo "own repo";;
   *"pulls/7/comments"*)    cat "$FAKE_GH_COMMENTS" 2>/dev/null || true;;
@@ -830,6 +831,181 @@ out_capped="$(cd "$ROOT" && MULTI_REVIEW_CONFIG="$TMP/config.json" bash bin/mult
 if grep -q 'FINDINGS\[fake\]=' <<<"$out" && ! grep -q ' timeout' <<<"$out" && grep -q ' timeout' <<<"$out_capped"; then
   ok "no default timeout: slow reviewer is waited for; --timeout still caps when given"
 else bad "no default timeout: $out"; fi
+
+# ---- test 32: deleted files are addressable; header-lookalike lines stay content ---------
+# A deleted file's removed lines are commentable (LEFT) under its old path — they used to
+# vanish with `+++ /dev/null`. Inside a hunk, a removed SQL comment `-- x` reads `--- x` and an
+# added `++ x` reads `+++ x`: neither is a file header, and treating them as one dropped the
+# line, shifted the numbering and renamed the file mid-hunk.
+cat > "$TMP/del.patch" <<'EOF'
+diff --git a/old.sql b/old.sql
+deleted file mode 100644
+index 1111111..0000000
+--- a/old.sql
++++ /dev/null
+@@ -1,2 +0,0 @@
+-SELECT 1;
+--- a comment
+diff --git a/q.sql b/q.sql
+index 1111111..2222222 100644
+--- a/q.sql
++++ b/q.sql
+@@ -1,3 +1,3 @@
+ SELECT 1;
+--- old comment
++++ new counter
+ SELECT 2;
+EOF
+dld="$(bash "$ROOT/lib/diff-lines.sh" "$TMP/del.patch")"
+if grep -qx $'old.sql\tLEFT\t1\tremoved' <<<"$dld" && grep -qx $'old.sql\tLEFT\t2\tremoved' <<<"$dld" \
+   && grep -qx $'q.sql\tLEFT\t2\tremoved' <<<"$dld" && grep -qx $'q.sql\tRIGHT\t2\tadded' <<<"$dld" \
+   && grep -qx $'q.sql\tRIGHT\t3\tcontext' <<<"$dld" && [ "$(cut -f1 <<<"$dld" | sort -u | tr '\n' ' ')" = "old.sql q.sql " ]; then
+  ok "hunk parser: deleted file's lines addressable; '--- x'/'+++ x' inside a hunk stay content"
+else bad "hunk parser deleted/lookalike: $dld"; fi
+
+# ---- test 33: callers of a deleted or renamed module are pulled into context -------------
+# Neither has a `+++ b/` header (a pure rename has no hunks at all), so the change looked
+# empty: no changed files, no reverse-reference search, and unchanged code still importing the
+# old name — the breakage itself — never reached the reviewers. A LEFT finding on the deleted
+# file must also ground as on the diff.
+DELREPO="$TMP/delrepo"; mkdir -p "$DELREPO/svc" "$DELREPO/web"
+printf 'def f():\n    pass\n'                    > "$DELREPO/svc/newname.py"
+printf 'from lib.legacy import thing\n'          > "$DELREPO/web/use.py"
+printf 'from svc import oldname\n'               > "$DELREPO/web/caller.py"
+git -C "$DELREPO" init -q
+git -C "$DELREPO" -c user.name=t -c user.email=t@t add -A
+git -C "$DELREPO" -c user.name=t -c user.email=t@t commit -qm init
+cat > "$TMP/delren.patch" <<'EOF'
+diff --git a/lib/legacy.py b/lib/legacy.py
+deleted file mode 100644
+index 1111111..0000000
+--- a/lib/legacy.py
++++ /dev/null
+@@ -1,2 +0,0 @@
+-def thing():
+-    return 1
+diff --git a/svc/oldname.py b/svc/newname.py
+similarity index 100%
+rename from svc/oldname.py
+rename to svc/newname.py
+EOF
+cat > "$TMP/fake_del.sh" <<'EOF'
+#!/usr/bin/env bash
+cat > "$1" <<'JSON'
+{"reviewer":"fake","findings":[{"file":"lib/legacy.py","line":1,"side":"LEFT","severity":"high","category":"bug","title":"still imported","detail":"web/use.py imports it","confidence":0.9}]}
+JSON
+EOF
+mkconfig "$TMP/fake_del.sh"
+out="$(cd "$DELREPO" && MULTI_REVIEW_CONFIG="$TMP/config.json" \
+  bash "$ROOT/bin/multi-review" --diff "$TMP/delren.patch" --no-reconcile --timeout 60 2>&1)"
+ws="$(grep -o 'WORKSPACE=.*' <<<"$out" | cut -d= -f2 | tr -d '\r')"
+f="$(findings_path "$out" | tr -d '\r')"
+if [ -n "$ws" ] && grep -q '### web/use.py' "$ws/prompt.md" && grep -q '### web/caller.py' "$ws/prompt.md" \
+   && [ "$(jq -r '.findings[0] | [.on_diff, .introduced] | join(",")' "$f" 2>/dev/null)" = "true,true" ]; then
+  ok "deleted/renamed modules: their callers attached as context; deleted-file finding on the diff"
+else bad "deleted/renamed context: $out $(cat "$f" 2>/dev/null)"; fi
+
+# ---- test 34: branch-mode diff ignores the user's diff.noprefix ---------------------------
+# With diff.noprefix the headers read `+++ src/app.py`: every parser keyed on `+++ b/` found no
+# files, so the run reviewed nothing addressable and posted nothing.
+NPREPO="$TMP/nprepo"; mkdir -p "$NPREPO/src"
+printf 'def main():\n    return 0\n' > "$NPREPO/src/app.py"
+git -C "$NPREPO" init -q
+git -C "$NPREPO" -c user.name=t -c user.email=t@t add -A
+git -C "$NPREPO" -c user.name=t -c user.email=t@t commit -qm base
+printf 'def main():\n    x = 1 / 0\n    return 0\n' > "$NPREPO/src/app.py"
+git -C "$NPREPO" -c user.name=t -c user.email=t@t commit -qam change
+git -C "$NPREPO" config diff.noprefix true
+git -C "$NPREPO" config color.diff always
+mkconfig "$TMP/fake1.sh"
+out="$(cd "$NPREPO" && MULTI_REVIEW_CONFIG="$TMP/config.json" \
+  bash "$ROOT/bin/multi-review" --base HEAD~1 --no-reconcile --timeout 60 2>&1)"
+f="$(findings_path "$out" | tr -d '\r')"
+if grep -q 'attached 1/1 changed files' <<<"$out" \
+   && [ "$(jq -r '.findings[0].on_diff' "$f" 2>/dev/null)" = "true" ]; then
+  ok "branch mode: diff.noprefix/color.diff=always don't hide the changed files"
+else bad "branch mode with diff.noprefix: $out"; fi
+
+# ---- test 35: posting filter fixes the path and drops a cross-hunk range ------------------
+# GitHub needs the EXACT diff path, so a tolerant match (`a/src/app.py`) must be rewritten,
+# not passed through to a guaranteed 422. A start_line in another hunk 422s the whole review,
+# so that range is dropped (the comment stays, single-line); a same-hunk range survives.
+# hunks.patch exposes RIGHT 1-3 (hunk 1) and RIGHT 11 (hunk 2).
+cat > "$TMP/fakerec_ranges.sh" <<'EOF'
+#!/usr/bin/env bash
+cat > "$2" <<'JSON'
+{"body":"r","event":"COMMENT","comments":[
+  {"path":"a/src/app.py","line":2,"side":"RIGHT","body":"[[HIGH]] prefixed path"},
+  {"path":"src/app.py","line":11,"start_line":2,"start_side":"RIGHT","side":"RIGHT","body":"[[HIGH]] cross hunk"},
+  {"path":"src/app.py","line":3,"start_line":1,"start_side":"RIGHT","side":"RIGHT","body":"[[HIGH]] good range"}]}
+JSON
+EOF
+mkconfig "$TMP/fake1.sh" "bash $TMP/fakerec_ranges.sh {PROMPT} {OUT}"
+rm -f "$FAKE_GH_POSTED"; : > "$FAKE_GH_COMMENTS"
+out="$(FAKE_GH_DIFF="$TMP/hunks.patch" post_run --max-comments 5)"
+if [ -f "$FAKE_GH_POSTED" ] \
+   && jq -e '.comments | length == 3' "$FAKE_GH_POSTED" >/dev/null \
+   && jq -e '[.comments[].path] | all(. == "src/app.py")' "$FAKE_GH_POSTED" >/dev/null \
+   && jq -e '.comments[] | select(.body | contains("cross hunk")) | has("start_line") | not' "$FAKE_GH_POSTED" >/dev/null \
+   && jq -e '.comments[] | select(.body | contains("good range")) | .start_line == 1' "$FAKE_GH_POSTED" >/dev/null; then
+  ok "post: tolerant path rewritten to the diff path; cross-hunk range dropped, same-hunk kept"
+else bad "post: path rewrite / range check: $out $(cat "$FAKE_GH_POSTED" 2>/dev/null)"; fi
+
+# ---- test 36: commit_id is the head that was DIFFED, not the head at post time ----------
+# The fake reconciler "pushes" mid-review by moving the head. The review must still pin the
+# head the diff came from — asking again at post time pinned every line number to a commit
+# nobody reviewed. Fan-out mode prints that head for the skill to pin.
+cat > "$TMP/fakerec_push.sh" <<EOF
+#!/usr/bin/env bash
+echo ffffffffffffffffffffffffffffffffffffffff > "$TMP/gh-sha.txt"
+printf '%s' '{"body":"ok","event":"COMMENT","comments":[{"path":"src/app.py","line":2,"side":"RIGHT","body":"[[HIGH]] x"}]}' > "\$2"
+EOF
+mkconfig "$TMP/fake1.sh" "bash $TMP/fakerec_push.sh {PROMPT} {OUT}"
+echo "$FAKE_GH_SHA" > "$TMP/gh-sha.txt"
+rm -f "$FAKE_GH_POSTED"; : > "$FAKE_GH_COMMENTS"
+out="$(FAKE_GH_SHA_FILE="$TMP/gh-sha.txt" post_run)"
+echo "$FAKE_GH_SHA" > "$TMP/gh-sha.txt"
+out2="$(cd "$REPO" && PATH="$TMP/bin:$PATH" MULTI_REVIEW_CONFIG="$TMP/config.json" \
+  bash "$ROOT/bin/multi-review" 7 --no-reconcile --timeout 60 2>&1)"
+if [ -f "$FAKE_GH_POSTED" ] \
+   && jq -e --arg sha "$FAKE_GH_SHA" '.commit_id == $sha' "$FAKE_GH_POSTED" >/dev/null \
+   && grep -qx "HEAD_SHA=$FAKE_GH_SHA" <<<"$(tr -d '\r' <<<"$out2")"; then
+  ok "post: commit_id pins the head captured before the diff, not the head at post time"
+else bad "post: head pinned at diff time: $out $(cat "$FAKE_GH_POSTED" 2>/dev/null) // $out2"; fi
+
+# ---- test 37: reconciler output is salvaged, and it runs in the workspace ---------------
+# A fenced payload used to abort the whole run at the very end. And the reconciler must
+# start in the throwaway workspace, like the reviewers, not in the repo under review.
+cat > "$TMP/fakerec_fence.sh" <<EOF
+#!/usr/bin/env bash
+pwd > "$TMP/rec-pwd.txt"
+printf '%s\n' 'Here is the review:' '\`\`\`json' '{"body":"fenced","event":"COMMENT","comments":[]}' '\`\`\`' > "\$2"
+EOF
+mkconfig "$TMP/fake1.sh" "bash $TMP/fakerec_fence.sh {PROMPT} {OUT}"
+out="$(cd "$REPO" && MULTI_REVIEW_CONFIG="$TMP/config.json" \
+  bash "$ROOT/bin/multi-review" --diff "$TMP/fixture.patch" --timeout 60 2>&1)"
+ws="$(grep -o 'workspace: .*' <<<"$out" | sed 's/^workspace: //' | tr -d '\r')"
+if grep -q 'COMBINED REVIEW' <<<"$out" && grep -q 'salvaged wrapped JSON' <<<"$out" \
+   && [ -n "$ws" ] && [ "$(cd "$ws" && pwd)" = "$(tr -d '\r' < "$TMP/rec-pwd.txt")" ]; then
+  ok "reconciler: fenced payload salvaged; runs in the workspace, not the reviewed repo"
+else bad "reconciler salvage/cwd: $out (pwd: $(cat "$TMP/rec-pwd.txt" 2>/dev/null))"; fi
+
+# ---- test 38: reviewers get /dev/null on stdin ----------------------------------------
+# With job control on, a background reviewer inherited the engine's stdin; one that reads it
+# (or stops at a prompt) waited forever. Feed the engine a stdin that never closes: a reviewer
+# that reads to EOF must still finish. (Without job control — Git Bash — bash already gave
+# background jobs /dev/null, so this guards the Linux/macOS path.)
+cat > "$TMP/fake_stdin.sh" <<'EOF'
+#!/usr/bin/env bash
+cat > /dev/null
+printf '%s' '{"reviewer":"fake","findings":[]}' > "$1"
+EOF
+mkconfig "$TMP/fake_stdin.sh"
+out="$(cd "$ROOT" && MULTI_REVIEW_CONFIG="$TMP/config.json" \
+  bash bin/multi-review --diff "$TMP/fixture.patch" --no-reconcile --timeout 10 2>&1 < <(sleep 20 2>/dev/null))"
+if grep -q 'FINDINGS\[fake\]=' <<<"$out" && ! grep -q ' timeout' <<<"$out"; then
+  ok "reviewers don't inherit the engine's stdin"
+else bad "reviewer stdin: $out"; fi
 
 echo
 echo "$pass passed, $fail failed"

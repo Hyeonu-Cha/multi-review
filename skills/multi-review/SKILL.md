@@ -20,12 +20,13 @@ Resolve `TOOL_DIR` — the directory holding `bin/`, `config/`, `prompts/`, `lib
 ## 2. Fan out the external reviewers (headless)
 From the repo being reviewed, run the engine in fan-out-only mode:
 ```
-bash $TOOL_DIR/bin/multi-review <PR# | --base <ref> | --diff <file>> --no-reconcile
+bash "$TOOL_DIR/bin/multi-review" <PR# | --base <ref> | --diff <file>> --no-reconcile
 ```
 There is no default timeout — the engine waits until every reviewer has finished, and slow models can take well over 10 minutes, so run it as a **background** command and wait for it to exit (pass `--timeout <seconds>` only if the user wants a cap). This runs every reviewer enabled in `$TOOL_DIR/config/reviewers.json` (e.g. `agy`) as a headless background job; each writes JSON findings to a file. The command prints lines you must capture:
 ```
-WORKSPACE=<dir>   DIFF=<path>   FINDINGS[<name>]=<path>   FAILED[<name>]=<log>
+WORKSPACE=<dir>   DIFF=<path>   HEAD_SHA=<sha, PR mode>   FINDINGS[<name>]=<path>   FAILED[<name>]=<log>
 ```
+`HEAD_SHA` is the PR head the diff was taken from — keep it for posting (step 6).
 - **`claude` is intentionally disabled as a headless reviewer in config — keep it that way.** You (the in-session Claude) ARE the "claude" reviewer, via your own pass in step 4. This uses your innate code-review ability instead of spawning a separate `claude -p` (which would burn the same Claude quota and double-count). The external fan-out is the *other* vendors (agy, codex, copilot, cursor). Do not re-enable a headless `claude` reviewer or pass `--reviewers claude`.
 - **Untrusted diff:** reviewers run permission-bypassed on an untrusted diff. The instruction/prompt scope them to read-and-write-findings only; if a reviewer log shows it tried to run commands or edit source, drop its findings and tell the user.
 
@@ -91,7 +92,7 @@ Open referenced/sibling files (Read/Grep in branch mode, `git show $REF:`/`git g
   ```
   with `body` (header), `event`, and `comments[]` — one inline comment per finding. `side`: `RIGHT` + new-file line for added/unchanged lines, `LEFT` + old-file line for removed lines; add `start_line`/`start_side` only for multi-line ranges; omit null keys. Verify each line is on the chosen side or the call 422s.
   Posting safeguards (mirror the engine's `--post` behavior):
-  - **Pin the head:** include `"commit_id": <PR head SHA>` (`gh pr view N --json headRefOid -q .headRefOid`) so a push during the review can't shift comments onto the wrong lines.
+  - **Pin the head:** include `"commit_id": <HEAD_SHA>` — the value the engine printed in step 2, i.e. the head the diff was taken from. Do **not** re-query `gh pr view --json headRefOid` now: after a push during the review it returns the new head, and every comment's line number would be pinned to a commit nobody reviewed. If `HEAD_SHA` differs from the current head, say so when posting.
   - **Don't repost:** fetch existing review comments first (`gh api repos/{owner}/{repo}/pulls/{N}/comments --paginate`) and skip any finding whose `multi-review:fp:<hash>` marker already exists. Tag each comment you post by appending `<!-- multi-review:fp:<hash> -->`, where `<hash>` is the first 12 hex chars of `git hash-object --stdin` over `path:line:first_line_of_body` (the first body line carries `[[SEVERITY]] title`, so two distinct findings on the same line+severity stay distinct).
   - **Don't block by default:** post `event: COMMENT` even when the verdict is REQUEST_CHANGES, unless the user explicitly says the review should block the merge.
   - **Cap noise:** post at most ~20 inline comments (highest severity first); summarize the rest in the review `body`.

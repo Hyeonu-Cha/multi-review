@@ -67,22 +67,28 @@ jqr() { jq "$@" | tr -d '\r'; }
 winpath() { cygpath -m "$1" 2>/dev/null || echo "$1"; }
 # A reviewer file is usable only if it's a JSON object with a `findings` array — not
 # merely well-formed JSON. Catches a CLI that wrote valid-but-wrong-shape output.
-valid_findings() { jqr -e 'type=="object" and (.findings|type=="array")' "$1" >/dev/null 2>&1; }
+FINDINGS_SHAPE='type=="object" and (.findings|type=="array")'
+# The reconciler output must be a postable reviews-API payload, not just valid JSON.
+PAYLOAD_SHAPE='type=="object" and (.body|type=="string") and (.event|type=="string") and (.comments|type=="array")'
+valid_findings() { jqr -e "$FINDINGS_SHAPE" "$1" >/dev/null 2>&1; }
+valid_payload() { jqr -e "$PAYLOAD_SHAPE" "$1" >/dev/null 2>&1; }
 # Headless CLIs routinely wrap good JSON in a markdown fence or a line of prose —
-# don't throw a reviewer away over packaging. Strip fences, take the outermost {...}
-# span, and rewrite the file in place if that parses (original kept at <file>.raw).
-salvage_findings() {
-  local f="$1" txt
-  valid_findings "$f" && return 0
+# don't throw a reviewer (or the reconciler's whole run) away over packaging. Strip fences,
+# take the outermost {...} span, and rewrite the file in place if that has the wanted shape
+# (original kept at <file>.raw).
+salvage_json() {  # salvage_json FILE JQ_SHAPE
+  local f="$1" shape="$2" txt
+  jqr -e "$shape" "$f" >/dev/null 2>&1 && return 0
   [ -s "$f" ] || return 1
   txt="$(tr -d '\r' < "$f" | sed -e 's/^```[a-zA-Z]*[[:space:]]*$//')"
   txt="${txt#"${txt%%\{*}"}"   # drop everything before the first {
   txt="${txt%"${txt##*\}}"}"   # drop everything after the last }
-  printf '%s' "$txt" | jq -e 'type=="object" and (.findings|type=="array")' >/dev/null 2>&1 || return 1
+  printf '%s' "$txt" | jq -e "$shape" >/dev/null 2>&1 || return 1
   cp -- "$f" "$f.raw"
   printf '%s\n' "$txt" > "$f"
   echo "› salvaged wrapped JSON: $f (original at $f.raw)" >&2
 }
+salvage_findings() { salvage_json "$1" "$FINDINGS_SHAPE"; }
 # Top-level shape isn't enough for the stages downstream — drop individual findings
 # missing a typed file/line/severity so every consumed field can be trusted.
 clean_findings() {
@@ -114,8 +120,6 @@ clean_findings() {
     "$f" > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
   mv -- "$tmp" "$f"
 }
-# The reconciler output must be a postable reviews-API payload, not just valid JSON.
-valid_payload() { jqr -e 'type=="object" and (.body|type=="string") and (.event|type=="string") and (.comments|type=="array")' "$1" >/dev/null 2>&1; }
 # Validate a numeric env knob: print it back if it's a non-negative integer, else warn
 # and print the default. A non-integer cap is worse than ignored — it's later compared
 # with `-gt`, which aborts that `[` test ("integer expression expected") once per file
@@ -129,7 +133,7 @@ numenv() { # numenv VALUE DEFAULT NAME
 }
 
 # ---- parse args -------------------------------------------------------------
-PR=""; DIFF_FILE=""; BASE="origin/main"
+PR=""; DIFF_FILE=""; BASE="origin/main"; HEAD_SHA=""
 REVIEWERS_OVERRIDE=""; RECONCILER_OVERRIDE=""; POST=0; TIMEOUT=0; BACKEND="auto"; NO_RECONCILE=0
 MAX_COMMENTS=20; BLOCK=0
 needval() { [ $# -ge 2 ] || die "missing argument for $1"; }
@@ -203,11 +207,18 @@ if [ -n "$DIFF_FILE" ]; then
   cp "$DIFF_FILE" "$DIFF"
 elif [ -n "$PR" ]; then
   need gh
+  # The head this run reviews, captured BEFORE the diff: --post pins commit_id to it. Asking
+  # again at post time (many minutes later) returns whatever was pushed meanwhile, which pins
+  # every comment's line number to a commit nobody reviewed.
+  HEAD_SHA="$(gh pr view "$PR" --json headRefOid -q .headRefOid | tr -d '\r')" || HEAD_SHA=""
   gh pr diff "$PR" > "$DIFF"
 else
   git rev-parse --verify "$BASE" >/dev/null 2>&1 \
     || die "base ref '$BASE' not found (use --base or pass a PR number)"
-  git diff "$BASE"...HEAD > "$DIFF"
+  # Explicit prefixes/colour/driver: the user's diff.noprefix, color.diff=always or an external
+  # diff tool would otherwise change the headers every parser here keys on (`+++ b/…`), and
+  # the run would find no changed files and post nothing.
+  git diff --no-color --no-ext-diff --src-prefix=a/ --dst-prefix=b/ "$BASE"...HEAD > "$DIFF"
 fi
 [ -s "$DIFF" ] || die "diff is empty — nothing to review"
 
@@ -265,6 +276,12 @@ if [ -n "$PR" ]; then
   if [ -n "$REPO_URL" ] && git fetch -q "$REPO_URL" "refs/pull/$PR/head" 2>/dev/null; then SNAP_REF="FETCH_HEAD"
   elif git fetch -q origin "refs/pull/$PR/head" 2>/dev/null; then SNAP_REF="FETCH_HEAD"
   else echo "› warn: could not fetch refs/pull/$PR/head — file snapshots fall back to the working tree and may be stale" >&2; fi
+  # A push between `gh pr view` and this fetch means the diff, the snapshots and the pinned
+  # head may disagree. Nothing expensive has run yet, so stop rather than review a mix.
+  if [ -n "$SNAP_REF" ] && [ -n "$HEAD_SHA" ]; then
+    got_sha="$(git rev-parse -q --verify FETCH_HEAD 2>/dev/null || true)"
+    [ "$got_sha" = "$HEAD_SHA" ] || die "PR #$PR head moved while fetching (${HEAD_SHA:0:7} → ${got_sha:0:7}) — re-run"
+  fi
 elif [ -z "$DIFF_FILE" ]; then
   SNAP_REF="HEAD"
 fi
@@ -290,9 +307,18 @@ TOTAL_CAP="$(numenv "${FULLFILE_TOTAL_CAP:-30000}" 30000 FULLFILE_TOTAL_CAP)"
 # quotes paths with spaces/special chars as `+++ "b/path with spaces"`, so strip an
 # optional leading quote, the `b/` prefix, and a trailing quote. (Non-ASCII octal escapes
 # inside a quoted path aren't decoded — those files just won't resolve and are skipped.)
-mapfile -t CHANGED < <(grep -E '^\+\+\+ "?b/' "$DIFF" \
-  | sed -E 's/^\+\+\+ //; s/^"//; s/^b\///; s/"$//' \
-  | sort -u)
+# Plus the files that header misses: a deleted file (`+++ /dev/null`; the hunk parser lists it
+# under its old path) and both names of a rename (a pure rename has no hunks, only `rename
+# from/to`). Neither has a post-image to snapshot, but their names still feed Tier 4 below,
+# which is how unchanged callers of a deleted or renamed module get pulled into context.
+# `|| true`: errexit+pipefail reach into this subshell, and a diff with no `+++ b/` header at
+# all (only deletions/renames) makes grep exit 1 — which would abort the group before the
+# lines below ever ran.
+mapfile -t CHANGED < <( { grep -E '^\+\+\+ "?b/' "$DIFF" \
+    | sed -E 's/^\+\+\+ //; s/^"//; s/^b\///; s/"$//' || true
+  cut -f1 "$DLTSV"
+  sed -nE 's/^rename (from|to) "?([^"]*)"?$/\2/p' "$DIFF"
+} | tr -d '\r' | sed '/^$/d' | sort -u)
 # ---- test-coverage signal ---------------------------------------------------
 # Whether a change ought to ship tests is a judgement call the reviewers should make, not one
 # the engine should make for them: refactors, renames, comment/config edits and dead-code
@@ -627,13 +653,16 @@ launch_none() {
   # reliable, so fall back to a plain job + wrapper-only kill — no regression, and no
   # portable subtree kill exists there.
   if [[ "$OSTYPE" != msys* && "$OSTYPE" != cygwin* && "$OSTYPE" != win* ]]; then NONE_PGKILL=1; fi
+  # stdin from /dev/null, explicitly: with job control on (set -m) a background job keeps the
+  # terminal as stdin, so a CLI that stops to prompt (expired login, update notice) is
+  # suspended by SIGTTIN and never finishes — an endless wait under the default --timeout 0.
   for i in "${!NAMES[@]}"; do
     if [ "$NONE_PGKILL" -eq 1 ]; then
-      p=$( { set -m; bash "${SCRIPTS[$i]}" > "$RUN/${NAMES[$i]}.log" 2>&1 & echo $!; } 2>/dev/null )
+      p=$( { set -m; bash "${SCRIPTS[$i]}" > "$RUN/${NAMES[$i]}.log" 2>&1 < /dev/null & echo $!; } 2>/dev/null )
       if [[ "$p" =~ ^[0-9]+$ ]]; then NONE_PIDS+=("$p")
-      else bash "${SCRIPTS[$i]}" > "$RUN/${NAMES[$i]}.log" 2>&1 & NONE_PIDS+=("$!"); fi
+      else bash "${SCRIPTS[$i]}" > "$RUN/${NAMES[$i]}.log" 2>&1 < /dev/null & NONE_PIDS+=("$!"); fi
     else
-      bash "${SCRIPTS[$i]}" > "$RUN/${NAMES[$i]}.log" 2>&1 &
+      bash "${SCRIPTS[$i]}" > "$RUN/${NAMES[$i]}.log" 2>&1 < /dev/null &
       NONE_PIDS+=("$!")
     fi
   done
@@ -895,6 +924,7 @@ if [ "$NO_RECONCILE" -eq 1 ]; then
   echo "TOOL_DIR=$ROOT"
   echo "WORKSPACE=$RUN"
   echo "DIFF=$DIFF"
+  [ -n "$HEAD_SHA" ] && echo "HEAD_SHA=$HEAD_SHA"   # the head this diff came from: pin commit_id to it
   for name in "${NAMES[@]}"; do
     if valid_findings "$RUN/$name.json"; then echo "FINDINGS[$name]=$RUN/$name.json"
     else echo "FAILED[$name]=$RUN/$name.log"; fi
@@ -978,8 +1008,10 @@ fi
 [ -n "$RTMPL" ] && [ "$RTMPL" != "null" ] || die "config has no reconciler command"
 rcmd="${RTMPL//\{PROMPT\}/$RECON_IN}"; rcmd="${rcmd//\{OUT\}/$FINAL}"
 echo "› reconciling $got reviews with $RECONCILER"
-bash -c "$rcmd" >/dev/null
+# In the throwaway workspace, like the reviewers — never the repo under review.
+(cd "$RUN" && bash -c "$rcmd") >/dev/null
 
+salvage_json "$FINAL" "$PAYLOAD_SHAPE" || true
 valid_payload "$FINAL" || die "reconciler output is not a valid reviews-API payload (need .body, .event, .comments[]): $FINAL"
 
 echo
@@ -1000,13 +1032,10 @@ if [ "$POST" -eq 1 ]; then
   read -r OWNER REPO < <(gh repo view --json owner,name -q '.owner.login + " " + .name' | tr -d '\r') || true
   [ -n "$OWNER" ] && [ -n "$REPO" ] || die "could not resolve owner/repo via gh"
 
-  # Pin the review to the head we actually reviewed. Without commit_id GitHub anchors
-  # to whatever the head is at post time — a push during the (long) review run would
-  # land every comment on the wrong lines.
-  # `|| HEAD_SHA=""`: with `pipefail`, a failing gh makes the whole pipeline non-zero and
-  # `set -e` would abort before the friendly die below.
-  HEAD_SHA="$(gh pr view "$PR" --json headRefOid -q .headRefOid | tr -d '\r')" || HEAD_SHA=""
-  [ -n "$HEAD_SHA" ] || die "could not resolve PR head SHA"
+  # Pin the review to the head we actually reviewed (HEAD_SHA, captured before the diff was
+  # fetched). Without commit_id GitHub anchors to whatever the head is at post time — a push
+  # during the (long) review run would land every comment on the wrong lines.
+  [ -n "$HEAD_SHA" ] || die "could not resolve PR head SHA (gh pr view failed when the diff was fetched)"
 
   # A model verdict must not gate merges unless explicitly allowed (--block).
   # (The --max-comments cap is applied LAST, below — after dedupe and the postable filter.)
@@ -1046,20 +1075,44 @@ if [ "$POST" -eq 1 ]; then
   # number would discard every finding in the run. Filter against the same hunk parser the
   # benchmark scores localization with, and fold anything dropped into the body so its
   # content still reaches the PR instead of vanishing.
-  # Path matching is deliberately tolerant (exact, or either side a "/"-suffix of the other):
-  # a false keep is recoverable — it just triggers the body-only retry below — while a false
-  # drop would silently detach a good finding.
+  # Path matching is tolerant (exact, or either side a "/"-suffix of the other) so an absolute
+  # or `a/`-prefixed path still lands — but GitHub only accepts the exact diff path, so a
+  # tolerant match REWRITES .path to it (keeping the model's path would 422 every time). An
+  # exact match wins; a suffix that fits two changed files is ambiguous and stays unpostable.
   UNPOSTABLE="$RUN/_unpostable.txt"; : > "$UNPOSTABLE"
   if [ -s "$DLTSV" ] && [ "$(jqr '.comments|length' "$PAYLOAD")" -gt 0 ]; then
     POSTABLE="$RUN/_postable.jsonl"; : > "$POSTABLE"
     while IFS= read -r c; do
-      cpath="$(jq -r '.path // ""' <<<"$c")"
-      cline="$(jq -r '.line // ""' <<<"$c")"
-      cside="$(jq -r '.side // "RIGHT"' <<<"$c")"
-      if awk -F'\t' -v f="$cpath" -v s="$cside" -v l="$cline" '
-           $2 == s && $3 == l && ($1 == f || index(f, "/" $1) > 0 || index($1, "/" f) > 0) { ok = 1; exit }
-           END { exit !ok }' "$DLTSV"; then
-        printf '%s\n' "$c" >> "$POSTABLE"
+      # \x1f-separated, not tabs: read collapses runs of whitespace IFS, which would shift an
+      # empty field (no start_line) into the next variable.
+      IFS=$'\x1f' read -r cpath cline cside csl css < <(jqr -r '[.path // "", (.line // "" | tostring),
+          .side // "RIGHT", (.start_line // "" | tostring), .start_side // .side // "RIGHT"]
+        | map(tostring) | join("\u001f")' <<<"$c")
+      if m="$(awk -F'\t' -v f="$cpath" -v s="$cside" -v l="$cline" -v sl="$csl" -v ss="$css" '
+           function ends(a, b) { return length(a) >= length(b) && substr(a, length(a) - length(b) + 1) == b }
+           $1 == f || ends(f, "/" $1) || ends($1, "/" f) {
+             on[$1 SUBSEP $2 SUBSEP $3] = 1
+             if ($2 == s && $3 == l) {
+               if ($1 == f) exact = $1
+               else if (!($1 in cand)) { cand[$1] = 1; ncand++; one = $1 }
+             }
+           }
+           END {
+             p = (exact != "") ? exact : ((ncand == 1) ? one : "")
+             if (p == "") exit 1
+             # Keep a multi-line range only if GitHub will take it: start before line and, on one
+             # side, every line between them exposed — i.e. one hunk (a gap means two hunks, and a
+             # cross-hunk range 422s the WHOLE review). A mixed-side range needs its start exposed.
+             r = 0
+             if (sl + 0 >= 1) {
+               if (ss == s) {
+                 if (sl + 0 < l + 0) { r = 1; for (i = sl + 0; i <= l + 0; i++) if (!((p SUBSEP s SUBSEP i) in on)) { r = 0; break } }
+               } else r = ((p SUBSEP ss SUBSEP (sl + 0)) in on)
+             }
+             print p "\t" r
+           }' "$DLTSV")"; then
+        jq -c --arg p "${m%%$'\t'*}" --argjson r "${m##*$'\t'}" \
+          '.path = $p | if $r == 1 then . else del(.start_line, .start_side) end' <<<"$c" >> "$POSTABLE"
       else
         jq -r '"- **\(.path):\(.line)** — \(.body // "" | split("\n")[0])"' <<<"$c" >> "$UNPOSTABLE"
       fi
