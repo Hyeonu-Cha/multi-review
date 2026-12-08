@@ -308,17 +308,19 @@ TOTAL_CAP="$(numenv "${FULLFILE_TOTAL_CAP:-30000}" 30000 FULLFILE_TOTAL_CAP)"
 # optional leading quote, the `b/` prefix, and a trailing quote. (Non-ASCII octal escapes
 # inside a quoted path aren't decoded — those files just won't resolve and are skipped.)
 # Plus the files that header misses: a deleted file (`+++ /dev/null`; the hunk parser lists it
-# under its old path) and both names of a rename (a pure rename has no hunks, only `rename
-# from/to`). Neither has a post-image to snapshot, but their names still feed Tier 4 below,
-# which is how unchanged callers of a deleted or renamed module get pulled into context.
+# under its old path, where its LEFT lines are commentable) and a pure rename's new name (no
+# hunks, only `rename to`). A rename's OLD name is not here: nothing is addressable under it,
+# and with it a finding citing a bare `handler.py` could canonicalise to the old path and drop
+# off the diff. It goes to RENAMED_FROM, which only feeds Tier 4's caller search below.
 # `|| true`: errexit+pipefail reach into this subshell, and a diff with no `+++ b/` header at
 # all (only deletions/renames) makes grep exit 1 — which would abort the group before the
 # lines below ever ran.
 mapfile -t CHANGED < <( { grep -E '^\+\+\+ "?b/' "$DIFF" \
     | sed -E 's/^\+\+\+ //; s/^"//; s/^b\///; s/"$//' || true
   cut -f1 "$DLTSV"
-  sed -nE 's/^rename (from|to) "?([^"]*)"?$/\2/p' "$DIFF"
+  sed -nE 's/^rename to "?([^"]*)"?$/\1/p' "$DIFF"
 } | tr -d '\r' | sed '/^$/d' | sort -u)
+mapfile -t RENAMED_FROM < <(sed -nE 's/^rename from "?([^"]*)"?$/\1/p' "$DIFF" | tr -d '\r')
 # ---- test-coverage signal ---------------------------------------------------
 # Whether a change ought to ship tests is a judgement call the reviewers should make, not one
 # the engine should make for them: refactors, renames, comment/config edits and dead-code
@@ -485,7 +487,7 @@ if [ "${#ALLFILES[@]}" -gt 0 ]; then
   # purpose: a DI registration sits in Program.cs at the project root, not beside
   # Services/FooService.cs, so directory-scoping would miss the case this exists for.
   # Ranked by match density so the closest consumers win the remaining budget first.
-  DEFS="$( { for f in "${CHANGED[@]}"; do b="${f##*/}"; printf '%s\n' "${b%.*}"; done
+  DEFS="$( { for f in "${CHANGED[@]}" "${RENAMED_FROM[@]}"; do b="${f##*/}"; printf '%s\n' "${b%.*}"; done
              for f in "${CHANGED[@]}"; do snapshot "$f" 2>/dev/null || true; done \
                | sed -nE 's/^[[:space:]]*(export[[:space:]]+)?((public|private|internal|protected|static|async|abstract|sealed)[[:space:]]+)*(def|class|func|function|interface|struct|record|enum|type)[[:space:]]+([A-Za-z_][A-Za-z0-9_]*).*/\5/p'
            } | grep -E '^[A-Za-z_][A-Za-z0-9_]{2,}$' | sort -u | head -n 50 || true)"
@@ -1046,30 +1048,6 @@ if [ "$POST" -eq 1 ]; then
   [ "$BLOCK" -eq 0 ] && [ "$(jqr -r '.event' "$FINAL")" = "REQUEST_CHANGES" ] \
     && echo "› verdict REQUEST_CHANGES downgraded to COMMENT (pass --block to let a model block merges)"
 
-  # Fingerprint each comment (path + line + first body line, which carries the
-  # `[[SEVERITY]] title`) and skip findings a previous run already posted — re-running
-  # on the same PR must not duplicate comments. Keying on the title (not just the
-  # severity prefix) keeps two distinct findings on the same line+severity distinct.
-  # The marker rides in an HTML comment, invisible when rendered on GitHub.
-  fp_for() { printf '%s' "$1" | git hash-object --stdin | cut -c1-12; }
-  EXISTING="$(gh api "repos/$OWNER/$REPO/pulls/$PR/comments" --paginate -q '.[].body' 2>/dev/null \
-    | grep -o 'multi-review:fp:[0-9a-f]\{12\}' | sort -u || true)"
-  # (POSTKEEP, not KEEP — KEEP is the workspace-retention count set at startup.)
-  # Kept comments stream to a JSONL tmp file, slurped into an array once at the end —
-  # no per-comment read-modify-write of a growing JSON file.
-  POSTKEEP="$RUN/_post_comments.json"
-  : > "$POSTKEEP.jsonl"
-  skipped=0
-  while IFS= read -r c; do
-    key="$(jq -r '"\(.path):\(.line):\(.body // "" | split("\n")[0])"' <<<"$c")"
-    fp="$(fp_for "$key")"
-    if grep -q "multi-review:fp:$fp" <<<"$EXISTING"; then skipped=$((skipped+1)); continue; fi
-    jq -c --arg fp "$fp" '.body += "\n\n<!-- multi-review:fp:\($fp) -->"' <<<"$c" >> "$POSTKEEP.jsonl"
-  done < <(jqr -c '.comments[]' "$PAYLOAD")
-  jq -s '.' "$POSTKEEP.jsonl" > "$POSTKEEP" && rm -f "$POSTKEEP.jsonl"
-  jqr --slurpfile cs "$POSTKEEP" '.comments = $cs[0]' "$PAYLOAD" > "$PAYLOAD.tmp" && mv "$PAYLOAD.tmp" "$PAYLOAD"
-  [ "$skipped" -gt 0 ] && echo "› skipped $skipped finding(s) already posted by a previous run"
-
   # Drop comments GitHub would reject before sending. The reviews API rejects the ENTIRE
   # review if a single inline comment names a line the diff doesn't expose, so one bad line
   # number would discard every finding in the run. Filter against the same hunk parser the
@@ -1079,6 +1057,10 @@ if [ "$POST" -eq 1 ]; then
   # or `a/`-prefixed path still lands — but GitHub only accepts the exact diff path, so a
   # tolerant match REWRITES .path to it (keeping the model's path would 422 every time). An
   # exact match wins; a suffix that fits two changed files is ambiguous and stays unpostable.
+  # (POSTKEEP, not KEEP — KEEP is the workspace-retention count set at startup.)
+  # Kept comments stream to a JSONL tmp file, slurped into an array once at the end —
+  # no per-comment read-modify-write of a growing JSON file.
+  POSTKEEP="$RUN/_post_comments.json"
   UNPOSTABLE="$RUN/_unpostable.txt"; : > "$UNPOSTABLE"
   if [ -s "$DLTSV" ] && [ "$(jqr '.comments|length' "$PAYLOAD")" -gt 0 ]; then
     POSTABLE="$RUN/_postable.jsonl"; : > "$POSTABLE"
@@ -1102,12 +1084,11 @@ if [ "$POST" -eq 1 ]; then
              if (p == "") exit 1
              # Keep a multi-line range only if GitHub will take it: start before line and, on one
              # side, every line between them exposed — i.e. one hunk (a gap means two hunks, and a
-             # cross-hunk range 422s the WHOLE review). A mixed-side range needs its start exposed.
+             # cross-hunk range 422s the WHOLE review). A mixed-side range is always dropped: this
+             # set cannot tell whether its LEFT start and RIGHT end share a hunk, and they are rare.
              r = 0
-             if (sl + 0 >= 1) {
-               if (ss == s) {
-                 if (sl + 0 < l + 0) { r = 1; for (i = sl + 0; i <= l + 0; i++) if (!((p SUBSEP s SUBSEP i) in on)) { r = 0; break } }
-               } else r = ((p SUBSEP ss SUBSEP (sl + 0)) in on)
+             if (sl + 0 >= 1 && ss == s && sl + 0 < l + 0) {
+               r = 1; for (i = sl + 0; i <= l + 0; i++) if (!((p SUBSEP s SUBSEP i) in on)) { r = 0; break }
              }
              print p "\t" r
            }' "$DLTSV")"; then
@@ -1127,6 +1108,28 @@ if [ "$POST" -eq 1 ]; then
       "$PAYLOAD" > "$PAYLOAD.tmp" && mv "$PAYLOAD.tmp" "$PAYLOAD"
     echo "› $n_unpost finding(s) not on a diff line — moved into the review body"
   fi
+
+  # Fingerprint each comment (path + line + first body line, which carries the
+  # `[[SEVERITY]] title`) and skip findings a previous run already posted — re-running
+  # on the same PR must not duplicate comments. Keying on the title (not just the
+  # severity prefix) keeps two distinct findings on the same line+severity distinct.
+  # The marker rides in an HTML comment, invisible when rendered on GitHub. This runs AFTER
+  # the postable filter so it hashes the exact diff path: hashing the model's spelling
+  # (`a/src/app.py` one run, `src/app.py` the next) reposted the same finding.
+  fp_for() { printf '%s' "$1" | git hash-object --stdin | cut -c1-12; }
+  EXISTING="$(gh api "repos/$OWNER/$REPO/pulls/$PR/comments" --paginate -q '.[].body' 2>/dev/null \
+    | grep -o 'multi-review:fp:[0-9a-f]\{12\}' | sort -u || true)"
+  : > "$POSTKEEP.jsonl"
+  skipped=0
+  while IFS= read -r c; do
+    key="$(jq -r '"\(.path):\(.line):\(.body // "" | split("\n")[0])"' <<<"$c")"
+    fp="$(fp_for "$key")"
+    if grep -q "multi-review:fp:$fp" <<<"$EXISTING"; then skipped=$((skipped+1)); continue; fi
+    jq -c --arg fp "$fp" '.body += "\n\n<!-- multi-review:fp:\($fp) -->"' <<<"$c" >> "$POSTKEEP.jsonl"
+  done < <(jqr -c '.comments[]' "$PAYLOAD")
+  jq -s '.' "$POSTKEEP.jsonl" > "$POSTKEEP" && rm -f "$POSTKEEP.jsonl"
+  jqr --slurpfile cs "$POSTKEEP" '.comments = $cs[0]' "$PAYLOAD" > "$PAYLOAD.tmp" && mv "$PAYLOAD.tmp" "$PAYLOAD"
+  [ "$skipped" -gt 0 ] && echo "› skipped $skipped finding(s) already posted by a previous run"
 
   # Cap LAST — after the already-posted and unpostable comments are gone — so the cap spends
   # its slots on findings that will actually land. Capping first let comments a previous run

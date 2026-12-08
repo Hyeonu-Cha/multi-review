@@ -214,7 +214,7 @@ The `reconciler` merges the external reviewers' findings. It is **not used by th
 ```json
 "reconciler":  { "name": "claude", "cmd": "cat {PROMPT} | claude -p --strict-mcp-config --tools \"\" | tee {OUT}" },
 "reconcilers": {
-  "codex": "cat {PROMPT} | codex exec -s read-only --skip-git-repo-check | tee {OUT}"
+  "codex": "cat {PROMPT} | codex exec -s read-only --skip-git-repo-check --ignore-user-config | tee {OUT}"
 }
 ```
 

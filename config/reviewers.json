@@ -33,7 +33,7 @@
     "cmd": "cat \"{PROMPT}\" | claude -p --strict-mcp-config --tools \"\" | tee \"{OUT}\""
   },
   "reconcilers": {
-    "codex": "cat \"{PROMPT}\" | codex exec -s read-only --skip-git-repo-check | tee \"{OUT}\""
+    "codex": "cat \"{PROMPT}\" | codex exec -s read-only --skip-git-repo-check --ignore-user-config | tee \"{OUT}\""
   },
   "static": {
     "_comment": "Deterministic regex pass over ADDED lines (merge-conflict markers, credential formats, debugger statements), reported as reviewer \"static\" whenever it finds something. Set enabled:false to turn it off.",

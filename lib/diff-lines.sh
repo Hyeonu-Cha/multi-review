@@ -39,15 +39,18 @@ awk -v wc="$WITH_CONTENT" '
       next
   }
   /^@@ / {                                              # @@ -old[,cnt] +new[,cnt] @@ (cnt defaults to 1)
-      match($0, /-[0-9]+(,[0-9]+)?/); h = substr($0, RSTART + 1, RLENGTH - 1)
-      old = h + 0; orem = index(h, ",") ? substr(h, index(h, ",") + 1) + 0 : 1
-      match($0, /\+[0-9]+(,[0-9]+)?/); h = substr($0, RSTART + 1, RLENGTH - 1)
-      new = h + 0; nrem = index(h, ",") ? substr(h, index(h, ",") + 1) + 0 : 1
+      # split, not "10,3"+0: a POSIX awk in a comma-decimal locale reads that as 10.3
+      match($0, /-[0-9]+(,[0-9]+)?/); n = split(substr($0, RSTART + 1, RLENGTH - 1), h, ",")
+      old = h[1] + 0; orem = (n > 1) ? h[2] + 0 : 1
+      match($0, /\+[0-9]+(,[0-9]+)?/); n = split(substr($0, RSTART + 1, RLENGTH - 1), h, ",")
+      new = h[1] + 0; nrem = (n > 1) ? h[2] + 0 : 1
       inhunk = (orem > 0 || nrem > 0)
       next
   }
   path == "" || !inhunk { next }                        # preamble (diff --git, index, …)
-  /No newline at end of file/ { next }                  # git no-newline marker
+  # The no-newline marker is a line starting "\ " (GNU diff localises the rest). Matching the
+  # text anywhere also swallowed CONTENT lines quoting it, desyncing the numbering and counts.
+  /^\\ / { next }
   # content column: the line minus its one-char prefix; empty for the trimmed blank line
   function tail(s) { return wc ? "\t" substr(s, 2) : "" }
   # The hunk body ends when both counts run out — that is what lets the header rules above

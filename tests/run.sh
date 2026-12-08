@@ -1007,6 +1007,82 @@ if grep -q 'FINDINGS\[fake\]=' <<<"$out" && ! grep -q ' timeout' <<<"$out"; then
   ok "reviewers don't inherit the engine's stdin"
 else bad "reviewer stdin: $out"; fi
 
+# ---- test 39: only a column-1 "\ " line is the no-newline marker --------------------------
+# Matching "No newline at end of file" anywhere also skipped CONTENT lines quoting it: the
+# numbering shifted, the hunk counts never ran out, and (with no `diff --git` line between
+# files, as `diff -u` writes) the next file's headers were read as lines of this one. GNU diff
+# localises the marker, so only its "\ " prefix is reliable.
+cat > "$TMP/nonl.patch" <<'EOF'
+--- a/m.sh
++++ b/m.sh
+@@ -1,2 +1,3 @@
+ a
++echo "No newline at end of file"
+ b
+--- a/n.sh
++++ b/n.sh
+@@ -1 +1 @@
+-x
+\ Kein Zeilenumbruch am Dateiende.
++y
+EOF
+got="$(bash "$ROOT/lib/diff-lines.sh" "$TMP/nonl.patch" | tr '\t' ' ' | tr '\n' ';')"
+want="m.sh RIGHT 1 context;m.sh RIGHT 2 added;m.sh RIGHT 3 context;n.sh LEFT 1 removed;n.sh RIGHT 1 added;"
+if [ "$got" = "$want" ]; then ok "hunk parser: a line quoting the no-newline text is content; localised marker skipped"
+else bad "hunk parser no-newline marker: $got"; fi
+
+# ---- test 40: a finding on a moved file grounds on the NEW path -----------------------------
+# The old name of a rename has no addressable line. Listing it as a changed file let a finding
+# citing the bare `handler.py` canonicalise to `a_dir/handler.py` (first match) and fall off
+# the diff.
+cat > "$TMP/move.patch" <<'EOF'
+diff --git a/a_dir/handler.py b/z_dir/handler.py
+similarity index 80%
+rename from a_dir/handler.py
+rename to z_dir/handler.py
+index 1111111..2222222 100644
+--- a/a_dir/handler.py
++++ b/z_dir/handler.py
+@@ -1,2 +1,2 @@
+ def h():
+-    return 1
++    return 2
+EOF
+cat > "$TMP/fake_move.sh" <<'EOF'
+#!/usr/bin/env bash
+cat > "$1" <<'JSON'
+{"reviewer":"fake","findings":[{"file":"handler.py","line":2,"side":"RIGHT","severity":"high","category":"bug","title":"t","detail":"d","confidence":0.9}]}
+JSON
+EOF
+mkconfig "$TMP/fake_move.sh"
+out="$(cd "$ROOT" && MULTI_REVIEW_CONFIG="$TMP/config.json" \
+  bash bin/multi-review --diff "$TMP/move.patch" --no-reconcile --timeout 60 2>&1)"
+f="$(findings_path "$out" | tr -d '\r')"
+if [ "$(jq -r '.findings[0] | [.file, .on_diff] | join(",")' "$f" 2>/dev/null)" = "z_dir/handler.py,true" ]; then
+  ok "moved file: a bare-basename finding grounds on the new path, on the diff"
+else bad "moved file grounding: $out $(cat "$f" 2>/dev/null)"; fi
+
+# ---- test 41: mixed-side range dropped; fingerprint uses the rewritten path ---------------
+# A LEFT start in hunk 2 with a RIGHT end in hunk 1 422s the whole review, and the line set
+# can't tell hunks apart across sides, so any mixed-side range is dropped (comment kept).
+# The fingerprint must hash the exact diff path: a re-run whose model spells the path
+# differently (`a/src/app.py` then `src/app.py`) is the same finding, not a new one.
+cat > "$TMP/fakerec_mixed.sh" <<'EOF'
+#!/usr/bin/env bash
+printf '{"body":"r","event":"COMMENT","comments":[{"path":"%s","line":2,"side":"RIGHT","start_line":10,"start_side":"LEFT","body":"[[HIGH]] mixed"}]}' "$REC_PATH" > "$2"
+EOF
+mkconfig "$TMP/fake1.sh" "bash $TMP/fakerec_mixed.sh {PROMPT} {OUT}"
+rm -f "$FAKE_GH_POSTED"; : > "$FAKE_GH_COMMENTS"
+out="$(REC_PATH=a/src/app.py FAKE_GH_DIFF="$TMP/hunks.patch" post_run)"
+mixed_ok=0
+jq -e '.comments | length == 1 and (.[0] | has("start_line") or has("start_side") | not) and .[0].path == "src/app.py"' \
+  "$FAKE_GH_POSTED" >/dev/null 2>&1 && mixed_ok=1
+jq -r '.comments[].body' "$FAKE_GH_POSTED" > "$FAKE_GH_COMMENTS" 2>/dev/null
+out2="$(REC_PATH=src/app.py FAKE_GH_DIFF="$TMP/hunks.patch" post_run)"
+if [ "$mixed_ok" = 1 ] && grep -q 'skipped 1 finding(s) already posted' <<<"$out2"; then
+  ok "post: mixed-side range dropped; re-run with another path spelling is deduped"
+else bad "post: mixed-side / fingerprint path: $out $(cat "$FAKE_GH_POSTED" 2>/dev/null) // $out2"; fi
+
 echo
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]
