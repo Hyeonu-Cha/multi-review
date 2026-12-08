@@ -49,6 +49,9 @@
 #   tmux    — optional, to watch live on Linux/WSL.
 #
 set -euo pipefail
+# mapfile and associative arrays need bash 4. Stock macOS bash is 3.2, where the run would
+# otherwise die midway on "mapfile: command not found".
+[ "${BASH_VERSINFO[0]}" -ge 4 ] || { echo "multi-review: needs bash >= 4, this is $BASH_VERSION (macOS: brew install bash)" >&2; exit 2; }
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONFIG="${MULTI_REVIEW_CONFIG:-$ROOT/config/reviewers.json}"

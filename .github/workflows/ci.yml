@@ -24,11 +24,12 @@ concurrency:
 jobs:
   test:
     # Windows (Git Bash) is the platform the engine is verified on end to end, and it has
-    # its own code paths (cygpath, process-tree kill), so the tests run there too.
+    # its own code paths (cygpath, process-tree kill), so the tests run there too. macOS has
+    # BSD sed/awk/grep and no setsid, and the README says the engine runs there.
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     # A normal run takes about 3 minutes on Linux and 9 on Windows; a hung test would
     # otherwise hold the runner for GitHub's 6-hour default.
@@ -41,8 +42,19 @@ jobs:
         with:
           # Nothing here uses git credentials after checkout; keep the token out of .git/config.
           persist-credentials: false
-      - name: Verify jq is available
-        run: jq --version
+      # Stock macOS bash is 3.2; the engine needs 4 (mapfile, associative arrays). Later steps
+      # and the tests' own `bash …` calls find the Homebrew one through PATH.
+      - name: Modern bash (macOS)
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          command -v "$(brew --prefix)/bin/bash" >/dev/null || brew install bash
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+      - name: Verify bash >= 4 and jq are available
+        run: |
+          bash -c 'echo "bash $BASH_VERSION"; [ "${BASH_VERSINFO[0]}" -ge 4 ]'
+          jq --version
       - name: Shell syntax check
         run: |
           bash -n bin/multi-review
@@ -69,7 +81,24 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # On a PR this is the merge commit; depth 2 brings its first parent, the base.
+          fetch-depth: 2
           persist-credentials: false
+      # Claude Code updates an installed plugin only when plugin.json's version changes, so a
+      # PR that changes what ships without a bump never reaches anyone who installed it.
+      - name: Version bumped when shipped files change
+        if: github.event_name == 'pull_request'
+        run: |
+          shipped="$(git diff --name-only HEAD^1 HEAD -- bin lib skills config prompts .claude-plugin)"
+          if [ -z "$shipped" ]; then echo "no shipped files changed"; exit 0; fi
+          old="$(git show HEAD^1:.claude-plugin/plugin.json | jq -r .version)"
+          new="$(jq -r .version .claude-plugin/plugin.json)"
+          echo "plugin.json version: $old -> $new"
+          if [ "$old" = "$new" ] || [ "$(printf '%s\n' "$old" "$new" | sort -V | tail -n 1)" != "$new" ]; then
+            echo "::error file=.claude-plugin/plugin.json::These shipped files changed, so raise \"version\" above $old:"
+            echo "$shipped"
+            exit 1
+          fi
       - name: Manifest structural check (jq)
         run: |
           set -e
