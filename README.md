@@ -1,6 +1,6 @@
 # multi-review
 
-[![CI](https://github.com/Hyeonu-Cha/multi-review/actions/workflows/ci.yml/badge.svg)](https://github.com/Hyeonu-Cha/multi-review/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE) [![version](https://img.shields.io/badge/version-0.1.27-blue)](.claude-plugin/plugin.json)
+[![CI](https://github.com/Hyeonu-Cha/multi-review/actions/workflows/ci.yml/badge.svg)](https://github.com/Hyeonu-Cha/multi-review/actions/workflows/ci.yml) [![License: MIT](https://badgen.net/static/License/MIT/yellow)](LICENSE) [![version](https://badgen.net/static/version/0.1.27/blue)](.claude-plugin/plugin.json)
 
 Multi-CLI code review. multi-review fans a PR diff out to several AI-CLI reviewers (Antigravity/`agy`, Codex, Copilot, Cursor) running **headlessly in parallel**, then **reconciles** their findings into one de-duplicated, severity-ranked review. Claude reviews through the `/multi-review` skill, in-session.
 
