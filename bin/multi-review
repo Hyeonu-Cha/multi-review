@@ -496,11 +496,13 @@ if [ "${#ALLFILES[@]}" -gt 0 ]; then
            } | grep -E '^[A-Za-z_][A-Za-z0-9_]{2,}$' | sort -u | head -n 50 || true)"
   if [ -n "$DEFS" ]; then
     DALT="$(paste -sd'|' - <<<"$DEFS")"
+    # -w, not \b…\b: git hands -E to the system regex, and macOS's has no \b (it matched
+    # nothing there). The names are identifiers, so a whole-word match is the same test.
     if [ -n "$SNAP_REF" ]; then
       # `git grep -c` prints ref:path:count with a ref, path:count without — drop the ref.
-      REVRAW="$(git grep -c -I -E "\\b($DALT)\\b" "$SNAP_REF" -- 2>/dev/null | sed -E 's#^[^:]*:##' || true)"
+      REVRAW="$(git grep -c -I -w -E "($DALT)" "$SNAP_REF" -- 2>/dev/null | sed -E 's#^[^:]*:##' || true)"
     else
-      REVRAW="$(git grep -c -I -E "\\b($DALT)\\b" -- 2>/dev/null || true)"
+      REVRAW="$(git grep -c -I -w -E "($DALT)" -- 2>/dev/null || true)"
     fi
     if [ -n "$REVRAW" ]; then
       while IFS= read -r c; do
