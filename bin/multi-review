@@ -49,6 +49,9 @@
 #   tmux    — optional, to watch live on Linux/WSL.
 #
 set -euo pipefail
+# mapfile and associative arrays need bash 4. Stock macOS bash is 3.2, where the run would
+# otherwise die midway on "mapfile: command not found".
+[ "${BASH_VERSINFO[0]}" -ge 4 ] || { echo "multi-review: needs bash >= 4, this is $BASH_VERSION (macOS: brew install bash)" >&2; exit 2; }
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONFIG="${MULTI_REVIEW_CONFIG:-$ROOT/config/reviewers.json}"
@@ -451,7 +454,7 @@ if [ "${#ALLFILES[@]}" -gt 0 ]; then
         | sed -E 's/^[[:space:]]*//; s/[[:space:]]+as[[:space:]]+.*//; s/[^A-Za-z0-9_].*//'
     } | grep -E '^[A-Za-z0-9_-]{2,}$' | sort -u | head -n 100 || true)"
   if [ -n "$SEGS" ]; then
-    ALT="$(paste -sd'|' <<<"$SEGS")"
+    ALT="$(paste -sd'|' - <<<"$SEGS")"
     while IFS= read -r c; do
       [ -n "${REL_SEEN[$c]:-}" ] && continue
       REL_SEEN["$c"]=1; CAND+=("$c")
@@ -473,7 +476,7 @@ if [ "${#ALLFILES[@]}" -gt 0 ]; then
     TYPES="$(for f in "${NSFILES[@]}"; do snapshot "$f" 2>/dev/null || true; done \
       | grep -oE '\b[A-Z][A-Za-z0-9_]{2,}\b' | sort -u | head -n 200 || true)"
     if [ -n "$TYPES" ]; then
-      TALT="$(paste -sd'|' <<<"$TYPES")"
+      TALT="$(paste -sd'|' - <<<"$TYPES")"
       while IFS= read -r c; do
         [ -n "${REL_SEEN[$c]:-}" ] && continue
         REL_SEEN["$c"]=1; CAND+=("$c")
@@ -492,12 +495,14 @@ if [ "${#ALLFILES[@]}" -gt 0 ]; then
                | sed -nE 's/^[[:space:]]*(export[[:space:]]+)?((public|private|internal|protected|static|async|abstract|sealed)[[:space:]]+)*(def|class|func|function|interface|struct|record|enum|type)[[:space:]]+([A-Za-z_][A-Za-z0-9_]*).*/\5/p'
            } | grep -E '^[A-Za-z_][A-Za-z0-9_]{2,}$' | sort -u | head -n 50 || true)"
   if [ -n "$DEFS" ]; then
-    DALT="$(paste -sd'|' <<<"$DEFS")"
+    DALT="$(paste -sd'|' - <<<"$DEFS")"
+    # -w, not \b…\b: git hands -E to the system regex, and macOS's has no \b (it matched
+    # nothing there). The names are identifiers, so a whole-word match is the same test.
     if [ -n "$SNAP_REF" ]; then
       # `git grep -c` prints ref:path:count with a ref, path:count without — drop the ref.
-      REVRAW="$(git grep -c -I -E "\\b($DALT)\\b" "$SNAP_REF" -- 2>/dev/null | sed -E 's#^[^:]*:##' || true)"
+      REVRAW="$(git grep -c -I -w -E "($DALT)" "$SNAP_REF" -- 2>/dev/null | sed -E 's#^[^:]*:##' || true)"
     else
-      REVRAW="$(git grep -c -I -E "\\b($DALT)\\b" -- 2>/dev/null || true)"
+      REVRAW="$(git grep -c -I -w -E "($DALT)" -- 2>/dev/null || true)"
     fi
     if [ -n "$REVRAW" ]; then
       while IFS= read -r c; do

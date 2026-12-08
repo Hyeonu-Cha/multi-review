@@ -259,7 +259,7 @@ It prints a per-reviewer hit/miss matrix with a **recall** row (planted bugs cau
 
 **Verified end to end, headless on Windows (Git Bash)** with the real reviewer CLIs: agy reviews as a background job and writes valid JSON findings; CRLF-safe config parsing; JSON-payload output; reconcile and console render; inline `--post`. Reviewers run their CLI's one-shot print mode and write findings to a file, so no terminal is needed, even for TTY-rendering CLIs like `agy`/Antigravity (which emit nothing to a pipe). Tune each reviewer's `cmd` per CLI, as non-interactive flags differ. The optional `--backend wezterm`/`tmux` live view spawns one pane per reviewer.
 
-The portable bash engine (fan-out, salvage, reconcile, posting) is exercised on Linux and Windows Git Bash in CI (`bash tests/run.sh`, 41 smoke tests) and runs anywhere with bash ≥ 4, `jq` and `git`. The end-to-end "verified" claim above is specifically the Windows Git Bash path with the real reviewer CLIs.
+The portable bash engine (fan-out, salvage, reconcile, posting) is exercised on Linux, macOS (Homebrew bash) and Windows Git Bash in CI (`bash tests/run.sh`, 41 smoke tests) and runs anywhere with bash ≥ 4, `jq` and `git`. The end-to-end "verified" claim above is specifically the Windows Git Bash path with the real reviewer CLIs.
 
 </details>
 
