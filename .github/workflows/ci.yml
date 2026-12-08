@@ -95,10 +95,18 @@ jobs:
           new="$(jq -r .version .claude-plugin/plugin.json)"
           echo "plugin.json version: $old -> $new"
           if [ "$old" = "$new" ] || [ "$(printf '%s\n' "$old" "$new" | sort -V | tail -n 1)" != "$new" ]; then
-            echo "::error file=.claude-plugin/plugin.json::These shipped files changed, so raise \"version\" above $old:"
+            echo "::error file=.claude-plugin/plugin.json::These shipped files changed, so raise \"version\" above $old (and the README badge):"
             echo "$shipped"
             exit 1
           fi
+      # The README's version badge is static: GitHub's image proxy times out on every dynamic
+      # shields.io badge (dynamic/json, github/package-json, github/v/tag all 504), so a live
+      # one shows as a broken image. Static means it must be kept equal to plugin.json by hand.
+      - name: README version badge matches plugin.json
+        run: |
+          v="$(jq -r .version .claude-plugin/plugin.json)"
+          grep -qF "img.shields.io/badge/version-$v-blue" README.md \
+            || { echo "::error file=README.md,line=3::The version badge must say $v, as plugin.json does."; exit 1; }
       - name: Manifest structural check (jq)
         run: |
           set -e
