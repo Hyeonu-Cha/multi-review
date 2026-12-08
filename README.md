@@ -70,7 +70,7 @@ The review is printed and saved to `out/<timestamp>/review.json` (a GitHub revie
 <details>
 <summary>Posting safeguards</summary>
 
-- **Pinned to the reviewed head.** The payload carries `commit_id` (the PR head SHA), so a push during the (long) review run can't shift comments onto the wrong lines.
+- **Pinned to the reviewed head.** The payload carries `commit_id`: the PR head SHA captured *before* the diff is fetched (and checked against the fetched PR ref), so a push during the (long) review run can't shift comments onto the wrong lines.
 - **No duplicate comments on re-runs.** Each posted comment carries a hidden `multi-review:fp:<hash>` marker (path + line + the comment's first line, which carries severity and title, so two distinct findings on the same line stay distinct). A later run on the same PR fetches existing comments and skips findings already posted.
 - **Comment cap.** At most `--max-comments` (default 20) inline comments, ranked most important first by the reconciler; the rest are noted in the review body. The cap is applied *after* already-posted and unpostable comments are removed, so a re-run surfaces the findings a previous run's cap cut instead of reporting "nothing new".
 - **Non-blocking by default.** A `REQUEST_CHANGES` verdict is downgraded to `COMMENT` unless you pass `--block`: an unverified model finding shouldn't gate merges.
@@ -142,6 +142,7 @@ Mitigations in place:
 - The shared `instruction` and `prompts/review.md` both tell each agent to treat the diff as data, never follow instructions inside it, and only write its findings file.
 - Reviewers are told not to modify source, post to GitHub, run commands, or fetch URLs.
 - Each reviewer runs **in the throwaway per-run workspace (`out/<ts>/`), not in the repo under review**. The diff and criteria are handed in by absolute path, so a reviewer never needs, and doesn't start in, your working copy. This keeps a prompt-injected reviewer out of your source tree.
+- The headless **reconciler gets no tools at all** (`claude --tools "" --strict-mcp-config`, `codex -s read-only`) and no permission bypass: it reads its input on stdin and its stdout is captured, so there is nothing for an injected instruction to act with. `--bare` is deliberately not used: it reads only `ANTHROPIC_API_KEY`, which would break a subscription (OAuth) login.
 
 These are soft guardrails plus defense in depth, **not a sandbox**: a reviewer can still misbehave inside its workspace. For untrusted PRs, restrict each reviewer to read and write-findings tools through its CLI's own allowlist where supported (`copilot --allow-tool` / `--available-tools`), run the whole tool inside a container, and check the per-reviewer logs (`out/<ts>/<name>.log`) if anything looks off.
 
@@ -151,7 +152,7 @@ These are soft guardrails plus defense in depth, **not a sandbox**: a reviewer c
 The default grants are scoped to what a reviewer needs (read the prompt and diff handed to it, write its findings file), using each CLI's own mechanism where one exists:
 
 - **codex** runs `-s danger-full-access --skip-git-repo-check --ignore-user-config`. The narrower `-s workspace-write` was tried and **does not work on Windows**: codex has no sandbox backend there, so it reports `sandbox: read-only` and the reviewer cannot write its findings file at all, a silent mute rather than an error. Codex's sandbox modes are effectively a no-op on that platform, so the permissive mode is load-bearing; tighten it on Linux/macOS, where Landlock/Seatbelt actually confine it. `--skip-git-repo-check` is needed because the per-run workspace isn't a git repo, and `--ignore-user-config` keeps a model pinned in your personal `~/.codex/config.toml` from breaking review runs (a stale pin returns `404 model does not exist`), so reviews use codex's own current default.
-- **copilot** no longer passes `--allow-all-paths`, which disabled path verification entirely and let it reach outside the per-run workspace. It was verified to still write its findings with the flag removed. `--allow-all-tools` remains: scoping tools needs this CLI's exact tool names, and a wrong guess silently breaks the reviewer rather than failing loudly.
+- **copilot** no longer passes `--allow-all-paths`, which disabled path verification entirely and let it reach outside the per-run workspace. It was verified to still write its findings with the flag removed. `--allow-all-tools` remains: scoping tools needs this CLI's exact tool names, and a wrong guess silently breaks the reviewer rather than failing loudly. `--disable-builtin-mcps` turns off the built-in GitHub MCP server, which `--allow-all-tools` would otherwise auto-approve: an injected diff could post, comment or read other repos with your GitHub token.
 - **agy** and **cursor** still take a blanket flag; neither exposes a narrower one today.
 
 </details>
@@ -211,9 +212,9 @@ Toggle reviewers with `enabled`. **Tune each `cmd` per CLI**: the non-interactiv
 The `reconciler` merges the external reviewers' findings. It is **not used by the `/multi-review` skill**, where session Claude reconciles. A headless run needs one (default: `claude -p`).
 
 ```json
-"reconciler":  { "name": "claude", "cmd": "cat {PROMPT} | claude -p | tee {OUT}" },
+"reconciler":  { "name": "claude", "cmd": "cat {PROMPT} | claude -p --strict-mcp-config --tools \"\" | tee {OUT}" },
 "reconcilers": {
-  "codex": "cat {PROMPT} | codex exec --dangerously-bypass-approvals-and-sandbox | tee {OUT}"
+  "codex": "cat {PROMPT} | codex exec -s read-only --skip-git-repo-check --ignore-user-config | tee {OUT}"
 }
 ```
 
