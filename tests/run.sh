@@ -1088,8 +1088,11 @@ else bad "post: mixed-side / fingerprint path: $out $(cat "$FAKE_GH_POSTED" 2>/d
 # this repo, not a diff-prefixed `foo.py`; `b/index.ts` names one file; a bare `index.ts` names
 # two, and used to take whichever sorted first (then post there). An absolute path ends in two
 # changed paths, b/foo.py and foo.py (`b/a/foo.py` likewise): the longer is the file it names.
-CANREPO="$TMP/canrepo"; mkdir -p "$CANREPO/a" "$CANREPO/b" "$CANREPO/src/a" "$CANREPO/src/b"
+# src/c/index.ts, unchanged, is attached as context (it names `index`): the ambiguous finding
+# must not be dropped as a finding on that related file.
+CANREPO="$TMP/canrepo"; mkdir -p "$CANREPO/a" "$CANREPO/b" "$CANREPO/src/a" "$CANREPO/src/b" "$CANREPO/src/c"
 for p in foo.py a/foo.py b/foo.py src/a/index.ts src/b/index.ts; do printf 'x\ny\n' > "$CANREPO/$p"; done
+printf 'export const index = 1;\n' > "$CANREPO/src/c/index.ts"
 git -C "$CANREPO" init -q
 git -C "$CANREPO" -c user.name=t -c user.email=t@t add -A
 git -C "$CANREPO" -c user.name=t -c user.email=t@t commit -qm init
@@ -1112,14 +1115,17 @@ mkconfig "$TMP/fake_canon.sh"
 out="$(cd "$CANREPO" && MULTI_REVIEW_CONFIG="$TMP/config.json" \
   bash "$ROOT/bin/multi-review" --diff "$TMP/canon.patch" --no-reconcile --timeout 60 2>&1)"
 f="$(findings_path "$out" | tr -d '\r')"
-if [ "$(jq -r '[.findings[] | "\(.title)=\(.file):\(.on_diff)"] | join(",")' "$f" 2>/dev/null)" \
+ws="$(grep -o 'WORKSPACE=.*' <<<"$out" | cut -d= -f2 | tr -d '\r')"
+if grep -q '### src/c/index.ts' "$ws/prompt.md" 2>/dev/null \
+   && [ "$(jq -r '[.findings[] | "\(.title)=\(.file):\(.on_diff)"] | join(",")' "$f" 2>/dev/null)" \
    = "top-level b=b/foo.py:true,diff-prefixed=a/foo.py:true,unique suffix=src/b/index.ts:true,ambiguous=index.ts:false,absolute=b/foo.py:true" ]; then
   ok "finding paths: exact first, longest tail of a full path, ambiguous suffix left alone"
 else bad "finding path resolution: $out $(cat "$f" 2>/dev/null)"; fi
 
-# ---- test 43: evidence that also matches off the diff still relocates onto it -------------
-# Line 2 repeats line 5's text but lies outside the hunk. Stopping at the cited line kept the
-# finding off the diff; it must move to 5. A match ONLY off the diff stays put, evidence_ok.
+# ---- test 43: a citation whose line holds the evidence stays put, even off the diff ---------
+# Line 2 (unchanged) repeats line 5's text (in the hunk). The reviewer cited 2 and quoted it
+# exactly: that is a pre-existing line, and moving it onto the added twin would post it on new
+# code as introduced. It stays at 2, evidence_ok, off the diff (the review body takes it).
 EV2REPO="$TMP/ev2repo"; mkdir -p "$EV2REPO/src"
 printf 'def a():\n    return result_value\ndef b():\n    step()\n    return result_value\n' > "$EV2REPO/src/app.py"
 git -C "$EV2REPO" init -q
@@ -1139,8 +1145,7 @@ cat > "$TMP/fake_ev2.sh" <<'EOF'
 #!/usr/bin/env bash
 cat > "$1" <<'JSON'
 {"reviewer":"fake","findings":[
- {"file":"src/app.py","line":2,"side":"RIGHT","severity":"high","category":"bug","title":"repeated","detail":"d","evidence":"return result_value","confidence":0.9},
- {"file":"src/app.py","line":1,"side":"RIGHT","severity":"low","category":"bug","title":"off-diff only","detail":"d","evidence":"def a():","confidence":0.9}
+ {"file":"src/app.py","line":2,"side":"RIGHT","severity":"high","category":"bug","title":"repeated","detail":"d","evidence":"return result_value","confidence":0.9}
 ]}
 JSON
 EOF
@@ -1148,9 +1153,8 @@ mkconfig "$TMP/fake_ev2.sh"
 out="$(cd "$EV2REPO" && MULTI_REVIEW_CONFIG="$TMP/config.json" \
   bash "$ROOT/bin/multi-review" --diff "$TMP/ev2.patch" --no-reconcile --timeout 60 2>&1)"
 f="$(findings_path "$out" | tr -d '\r')"
-if [ "$(jq -r '[.findings[] | select(.title=="repeated") | .line, .relocated_from, .on_diff] | join(",")' "$f" 2>/dev/null)" = "5,2,true" ] \
-   && [ "$(jq -r '[.findings[] | select(.title=="off-diff only") | .line, .evidence_ok, .on_diff] | join(",")' "$f" 2>/dev/null)" = "1,true,false" ]; then
-  ok "evidence: an off-diff twin doesn't pin the finding; an off-diff-only match stays put"
+if [ "$(jq -r '.findings[] | select(.title=="repeated") | [.line, .evidence_ok, .on_diff, has("relocated_from")] | join(",")' "$f" 2>/dev/null)" = "2,true,false,false" ]; then
+  ok "evidence: a citation whose line holds the evidence is not moved onto an added twin"
 else bad "evidence off-diff twin: $out $(cat "$f" 2>/dev/null)"; fi
 
 # ---- test 44: callers of a DELETED function are pulled into context ------------------------
@@ -1208,6 +1212,29 @@ ws="$(grep -o 'WORKSPACE=.*' <<<"$out" | cut -d= -f2 | tr -d '\r')"
 if [ -n "$ws" ] && grep -q '### lib/helper.ts' "$ws/prompt.md" && grep -q '### util/strings.js' "$ws/prompt.md"; then
   ok "JS/TS import-from and require() attach the imported modules"
 else bad "JS/TS imports: $out"; fi
+
+# ---- test 46: a big deletion can't crowd current names out of the caller search ----------
+# 60 deleted methods sort before zeta_fn, the one current declaration. Under one alphabetical
+# 50-name cap they pushed it out and its caller (web/user.py) was never attached. Dunder names
+# match nearly every file, so web/noise.py (only `__init__`) must stay out.
+CAPREPO="$TMP/caprepo"; mkdir -p "$CAPREPO/svc" "$CAPREPO/web"
+printf 'def zeta_fn():\n    return 1\n'                      > "$CAPREPO/svc/handler.py"
+printf 'def go():\n    return zeta_fn()\n'                   > "$CAPREPO/web/user.py"
+printf 'class N:\n    def __init__(self):\n        pass\n'   > "$CAPREPO/web/noise.py"
+git -C "$CAPREPO" init -q
+git -C "$CAPREPO" -c user.name=t -c user.email=t@t add -A
+git -C "$CAPREPO" -c user.name=t -c user.email=t@t commit -qm init
+{ printf 'diff --git a/svc/handler.py b/svc/handler.py\nindex 1111111..2222222 100644\n--- a/svc/handler.py\n+++ b/svc/handler.py\n@@ -1,124 +1,2 @@\n'
+  printf -- '-def __init__(self):\n-    pass\n'
+  for i in $(seq -w 1 60); do printf -- '-def aaa_%s():\n-    pass\n' "$i"; done
+  printf ' def zeta_fn():\n     return 1\n'; } > "$TMP/cap.patch"
+mkconfig "$TMP/fake1.sh"
+out="$(cd "$CAPREPO" && MULTI_REVIEW_CONFIG="$TMP/config.json" \
+  bash "$ROOT/bin/multi-review" --diff "$TMP/cap.patch" --no-reconcile --timeout 60 2>&1)"
+ws="$(grep -o 'WORKSPACE=.*' <<<"$out" | cut -d= -f2 | tr -d '\r')"
+if [ -n "$ws" ] && grep -q '### web/user.py' "$ws/prompt.md" && ! grep -q '### web/noise.py' "$ws/prompt.md"; then
+  ok "caller search: current names win the cap over deleted ones; dunder names ignored"
+else bad "caller search cap: $out"; fi
 
 echo
 echo "$pass passed, $fail failed"
