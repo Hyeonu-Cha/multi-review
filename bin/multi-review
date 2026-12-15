@@ -437,10 +437,12 @@ if [ "${#ALLFILES[@]}" -gt 0 ]; then
   # a `require(...)` anywhere (usually preceded by const/let, so no line anchor); and
   # line-anchored single-keyword imports (using/use/#include/bare `import y`).
   # `|| true`: no import lines at all is a normal outcome, not an error (grep exits 1).
+  # The word boundary is spelled `(^|…[^A-Za-z0-9_])`, not GNU `\<`: macOS sed uses the system
+  # regex, which (like its \b) need not support it.
   SEGS="$( { for f in "${CHANGED[@]}"; do snapshot "$f" 2>/dev/null || true; done \
         | sed -nE \
-            -e 's@.*\<from[[:space:]]+["'\''(]*([A-Za-z0-9_@./-]+).*@\1@p' \
-            -e 's@.*\<require[[:space:]]*\(["'\'']*([A-Za-z0-9_@./-]+).*@\1@p' \
+            -e 's@(^|.*[^A-Za-z0-9_])from[[:space:]]+["'\''(]*([A-Za-z0-9_@./-]+).*@\2@p' \
+            -e 's@(^|.*[^A-Za-z0-9_])require[[:space:]]*\(["'\'']*([A-Za-z0-9_@./-]+).*@\2@p' \
             -e 's@^[[:space:]]*(import|using|use|include|#include)[[:space:]<("'\''=]+([A-Za-z0-9_@./-]+).*@\2@p' \
         | sed -E 's@.*[/.]@@'
       # `from pkg import a, b` names the FILES a and b, but the rule above captures only
