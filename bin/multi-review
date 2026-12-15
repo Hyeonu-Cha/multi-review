@@ -490,8 +490,12 @@ if [ "${#ALLFILES[@]}" -gt 0 ]; then
   # purpose: a DI registration sits in Program.cs at the project root, not beside
   # Services/FooService.cs, so directory-scoping would miss the case this exists for.
   # Ranked by match density so the closest consumers win the remaining budget first.
+  # Declarations come from the post-change files AND the diff's removed lines: a function or
+  # type this change deletes is gone from the file, and its callers are exactly what the
+  # deletion breaks. (A `--- a/…` header loses one `-` there and then matches no declaration.)
   DEFS="$( { for f in "${CHANGED[@]}" "${RENAMED_FROM[@]}"; do b="${f##*/}"; printf '%s\n' "${b%.*}"; done
-             for f in "${CHANGED[@]}"; do snapshot "$f" 2>/dev/null || true; done \
+             { for f in "${CHANGED[@]}"; do snapshot "$f" 2>/dev/null || true; done
+               sed -n 's/^-//p' "$DIFF"; } \
                | sed -nE 's/^[[:space:]]*(export[[:space:]]+)?((public|private|internal|protected|static|async|abstract|sealed)[[:space:]]+)*(def|class|func|function|interface|struct|record|enum|type)[[:space:]]+([A-Za-z_][A-Za-z0-9_]*).*/\5/p'
            } | grep -E '^[A-Za-z_][A-Za-z0-9_]{2,}$' | sort -u | head -n 50 || true)"
   if [ -n "$DEFS" ]; then
@@ -857,14 +861,18 @@ annotate_findings() {  # annotate_findings <reviewer json>  (rewritten in place)
   changed_json="$(printf '%s\n' "${CHANGED[@]}" | jq -R . | jq -s 'map(select(length > 0))')"
   related_json="$(printf '%s\n' "${RELATED_ATTACHED[@]}" | jq -R . | jq -s 'map(select(length > 0))')"
   before="$(jqr '.findings|length' "$f")"
-  # 1. canonical paths; drop related-file findings. Tolerant matching (exact, or either side a
-  #    "/"-suffix of the other) — the same rule the posting filter applies. The `a/`/`b/` diff
-  #    prefix is only stripped as a second attempt, so a real top-level `b/` dir still resolves.
+  # 1. canonical paths; drop related-file findings. The posting filter's rule: an exact path
+  #    wins, else the ONE file either side is a "/"-suffix of; two candidates is ambiguous and
+  #    resolves to nothing (`index.ts` with src/a/ and src/b/ both changed used to take
+  #    whichever sorted first, and then posted there). The `a/`/`b/` diff prefix is stripped
+  #    only when the path as given matches nothing, so a real top-level `b/` dir still resolves.
   jqr --argjson changed "$changed_json" --argjson related "$related_json" '
     def norm: gsub("\\\\"; "/") | sub("^\\./"; "");
-    def canon($set): . as $p
-      | ([$p, ($p | sub("^[ab]/"; ""))] | unique) as $ps
-      | ($set | map(select(. as $s | any($ps[]; . as $q | $q == $s or ($q | endswith("/" + $s)) or ($s | endswith("/" + $q))))) | first) // null;
+    def match1($set): . as $q
+      | if ($set | index($q)) != null then $q
+        else [$set[] | select(. as $s | ($q | endswith("/" + $s)) or ($s | endswith("/" + $q)))]
+          | if length == 1 then .[0] else null end end;
+    def canon($set): match1($set) // (sub("^[ab]/"; "") | match1($set));
     .findings |= map(.file |= norm
       | (.file | canon($changed)) as $c
       | if $c != null then .file = $c
@@ -890,12 +898,14 @@ annotate_findings() {  # annotate_findings <reviewer json>  (rewritten in place)
                 | ([ $lines | to_entries[] | select(.value == $ev) | .key + 1 ]) as $exact
                 | (if ($exact | length) > 0 then $exact
                    else [ $lines | to_entries[] | select(($ev | length) >= 12 and (.value | contains($ev))) | .key + 1 ] end) as $m
-                | if ($m | index($orig)) != null then .evidence_ok = true
-                  else ([ $m[] | select(. as $l | $right | index($l) != null) ]
-                        | sort_by((. - $orig) | if . < 0 then -. else . end) | first) as $best
-                    | if $best != null then .line = $best | .relocated_from = $orig | .evidence_ok = true
-                      else .evidence_ok = false end
-                  end
+                | ([ $m[] | select(. as $l | $right | index($l) != null) ]
+                   | sort_by((. - $orig) | if . < 0 then -. else . end) | first) as $best
+                # A match at the cited line counts only if that line is on the diff: repeated code
+                # (`return result;`) also sits outside the hunk, and stopping there left the
+                # finding off the diff when the same text was on it.
+                | if ($m | index($orig)) != null and ($right | index($orig)) != null then .evidence_ok = true
+                  elif $best != null then .line = $best | .relocated_from = $orig | .evidence_ok = true
+                  else .evidence_ok = (($m | index($orig)) != null) end
                 # a moved end line can leave a multi-line range backwards: drop the range, keep the finding
                 | (if (has("start_line") and .start_line >= .line) then del(.start_line, .start_side) else . end)
               end
