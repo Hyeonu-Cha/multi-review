@@ -437,10 +437,12 @@ if [ "${#ALLFILES[@]}" -gt 0 ]; then
   # a `require(...)` anywhere (usually preceded by const/let, so no line anchor); and
   # line-anchored single-keyword imports (using/use/#include/bare `import y`).
   # `|| true`: no import lines at all is a normal outcome, not an error (grep exits 1).
+  # The word boundary is spelled `(^|…[^A-Za-z0-9_])`, not GNU `\<`: macOS sed uses the system
+  # regex, which (like its \b) need not support it.
   SEGS="$( { for f in "${CHANGED[@]}"; do snapshot "$f" 2>/dev/null || true; done \
         | sed -nE \
-            -e 's@.*\<from[[:space:]]+["'\''(]*([A-Za-z0-9_@./-]+).*@\1@p' \
-            -e 's@.*\<require[[:space:]]*\(["'\'']*([A-Za-z0-9_@./-]+).*@\1@p' \
+            -e 's@(^|.*[^A-Za-z0-9_])from[[:space:]]+["'\''(]*([A-Za-z0-9_@./-]+).*@\2@p' \
+            -e 's@(^|.*[^A-Za-z0-9_])require[[:space:]]*\(["'\'']*([A-Za-z0-9_@./-]+).*@\2@p' \
             -e 's@^[[:space:]]*(import|using|use|include|#include)[[:space:]<("'\''=]+([A-Za-z0-9_@./-]+).*@\2@p' \
         | sed -E 's@.*[/.]@@'
       # `from pkg import a, b` names the FILES a and b, but the rule above captures only
@@ -490,10 +492,17 @@ if [ "${#ALLFILES[@]}" -gt 0 ]; then
   # purpose: a DI registration sits in Program.cs at the project root, not beside
   # Services/FooService.cs, so directory-scoping would miss the case this exists for.
   # Ranked by match density so the closest consumers win the remaining budget first.
-  DEFS="$( { for f in "${CHANGED[@]}" "${RENAMED_FROM[@]}"; do b="${f##*/}"; printf '%s\n' "${b%.*}"; done
-             for f in "${CHANGED[@]}"; do snapshot "$f" 2>/dev/null || true; done \
-               | sed -nE 's/^[[:space:]]*(export[[:space:]]+)?((public|private|internal|protected|static|async|abstract|sealed)[[:space:]]+)*(def|class|func|function|interface|struct|record|enum|type)[[:space:]]+([A-Za-z_][A-Za-z0-9_]*).*/\5/p'
-           } | grep -E '^[A-Za-z_][A-Za-z0-9_]{2,}$' | sort -u | head -n 50 || true)"
+  # Declarations come from the post-change files, then from the diff's removed lines: a function
+  # or type this change deletes is gone from the file, and its callers are exactly what the
+  # deletion breaks. Current names go first, so a large deletion can't push them past the cap.
+  # Dunder names (`__init__`) are dropped: they match nearly every file. (A `--- a/…` header
+  # loses one `-` and then matches no declaration.)
+  DECL='s/^[[:space:]]*(export[[:space:]]+)?((public|private|internal|protected|static|async|abstract|sealed)[[:space:]]+)*(def|class|func|function|interface|struct|record|enum|type)[[:space:]]+([A-Za-z_][A-Za-z0-9_]*).*/\5/p'
+  DEFS="$( { { for f in "${CHANGED[@]}" "${RENAMED_FROM[@]}"; do b="${f##*/}"; printf '%s\n' "${b%.*}"; done
+               for f in "${CHANGED[@]}"; do snapshot "$f" 2>/dev/null || true; done | sed -nE "$DECL"
+             } | sort -u
+             sed -n 's/^-//p' "$DIFF" | sed -nE "$DECL" | sort -u
+           } | grep -E '^[A-Za-z_][A-Za-z0-9_]{2,}$' | grep -vE '^__.*__$' | awk '!seen[$0]++' | head -n 50 || true)"
   if [ -n "$DEFS" ]; then
     DALT="$(paste -sd'|' - <<<"$DEFS")"
     # -w, not \b…\b: git hands -E to the system regex, and macOS's has no \b (it matched
@@ -857,17 +866,29 @@ annotate_findings() {  # annotate_findings <reviewer json>  (rewritten in place)
   changed_json="$(printf '%s\n' "${CHANGED[@]}" | jq -R . | jq -s 'map(select(length > 0))')"
   related_json="$(printf '%s\n' "${RELATED_ATTACHED[@]}" | jq -R . | jq -s 'map(select(length > 0))')"
   before="$(jqr '.findings|length' "$f")"
-  # 1. canonical paths; drop related-file findings. Tolerant matching (exact, or either side a
-  #    "/"-suffix of the other) — the same rule the posting filter applies. The `a/`/`b/` diff
-  #    prefix is only stripped as a second attempt, so a real top-level `b/` dir still resolves.
+  # 1. canonical paths; drop related-file findings. An exact path wins, else the ONE file either
+  #    side is a "/"-suffix of. Several candidates are ambiguous and resolve to nothing (`index.ts`
+  #    with src/a/ and src/b/ both changed used to take whichever sorted first, and then posted
+  #    there) — unless every one is a tail of the finding's path (an absolute or prefixed path,
+  #    `C:/repo/b/foo.py` against b/foo.py and foo.py): then the longest is the file it names.
+  #    The `a/`/`b/` diff prefix is stripped only when the path as given matches nothing, so a
+  #    real top-level `b/` dir still resolves. A path that fits changed files only ambiguously is
+  #    kept as written, never dropped as a related-file finding because one context file fits too.
   jqr --argjson changed "$changed_json" --argjson related "$related_json" '
     def norm: gsub("\\\\"; "/") | sub("^\\./"; "");
-    def canon($set): . as $p
-      | ([$p, ($p | sub("^[ab]/"; ""))] | unique) as $ps
-      | ($set | map(select(. as $s | any($ps[]; . as $q | $q == $s or ($q | endswith("/" + $s)) or ($s | endswith("/" + $q))))) | first) // null;
+    def cands($set): . as $q | [$set[] | select(. as $s | ($q | endswith("/" + $s)) or ($s | endswith("/" + $q)))];
+    def match1($set): . as $q
+      | if ($set | index($q)) != null then $q
+        else cands($set)
+          | if length == 1 then .[0]
+            elif length > 1 and all(.[]; . as $s | $q | endswith("/" + $s)) then max_by(length)
+            else null end end;
+    def canon($set): match1($set) // (sub("^[ab]/"; "") | match1($set));
+    def touches($set): [., sub("^[ab]/"; "")] | any(.[]; . as $q | ($set | index($q)) != null or (cands($set) | length > 0));
     .findings |= map(.file |= norm
       | (.file | canon($changed)) as $c
       | if $c != null then .file = $c
+        elif (.file | touches($changed)) then .
         elif (.file | canon($related)) != null then empty
         else . end)' "$f" > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
   mv -- "$tmp" "$f"
@@ -890,6 +911,9 @@ annotate_findings() {  # annotate_findings <reviewer json>  (rewritten in place)
                 | ([ $lines | to_entries[] | select(.value == $ev) | .key + 1 ]) as $exact
                 | (if ($exact | length) > 0 then $exact
                    else [ $lines | to_entries[] | select(($ev | length) >= 12 and (.value | contains($ev))) | .key + 1 ] end) as $m
+                # The cited line holding the evidence settles it, even off the diff: moving it onto
+                # an added twin (`return null;` both before and in the hunk) would post a
+                # pre-existing bug on new code as introduced. Off the diff, it lands in the body.
                 | if ($m | index($orig)) != null then .evidence_ok = true
                   else ([ $m[] | select(. as $l | $right | index($l) != null) ]
                         | sort_by((. - $orig) | if . < 0 then -. else . end) | first) as $best

@@ -1083,6 +1083,159 @@ if [ "$mixed_ok" = 1 ] && grep -q 'skipped 1 finding(s) already posted' <<<"$out
   ok "post: mixed-side range dropped; re-run with another path spelling is deduped"
 else bad "post: mixed-side / fingerprint path: $out $(cat "$FAKE_GH_POSTED" 2>/dev/null) // $out2"; fi
 
+# ---- test 42: finding paths resolve exact-first; an ambiguous suffix resolves to nothing ----
+# Real top-level a/ and b/ dirs, a root foo.py, and two index.ts files. `b/foo.py` is a path in
+# this repo, not a diff-prefixed `foo.py`; `b/index.ts` names one file; a bare `index.ts` names
+# two, and used to take whichever sorted first (then post there). An absolute path ends in two
+# changed paths, b/foo.py and foo.py (`b/a/foo.py` likewise): the longer is the file it names.
+# src/c/index.ts, unchanged, is attached as context (it names `index`): the ambiguous finding
+# must not be dropped as a finding on that related file.
+CANREPO="$TMP/canrepo"; mkdir -p "$CANREPO/a" "$CANREPO/b" "$CANREPO/src/a" "$CANREPO/src/b" "$CANREPO/src/c"
+for p in foo.py a/foo.py b/foo.py src/a/index.ts src/b/index.ts; do printf 'x\ny\n' > "$CANREPO/$p"; done
+printf 'export const index = 1;\n' > "$CANREPO/src/c/index.ts"
+git -C "$CANREPO" init -q
+git -C "$CANREPO" -c user.name=t -c user.email=t@t add -A
+git -C "$CANREPO" -c user.name=t -c user.email=t@t commit -qm init
+for p in foo.py a/foo.py b/foo.py src/a/index.ts src/b/index.ts; do
+  printf 'diff --git a/%s b/%s\nindex 1111111..2222222 100644\n--- a/%s\n+++ b/%s\n@@ -1,1 +1,2 @@\n x\n+y\n' "$p" "$p" "$p" "$p"
+done > "$TMP/canon.patch"
+cat > "$TMP/fake_canon.sh" <<'EOF'
+#!/usr/bin/env bash
+cat > "$1" <<'JSON'
+{"reviewer":"fake","findings":[
+ {"file":"b/foo.py","line":2,"side":"RIGHT","severity":"high","category":"bug","title":"top-level b","detail":"d","confidence":0.9},
+ {"file":"b/a/foo.py","line":2,"side":"RIGHT","severity":"high","category":"bug","title":"diff-prefixed","detail":"d","confidence":0.9},
+ {"file":"b/index.ts","line":2,"side":"RIGHT","severity":"high","category":"bug","title":"unique suffix","detail":"d","confidence":0.9},
+ {"file":"index.ts","line":2,"side":"RIGHT","severity":"high","category":"bug","title":"ambiguous","detail":"d","confidence":0.9},
+ {"file":"C:\\work\\repo\\b\\foo.py","line":2,"side":"RIGHT","severity":"high","category":"bug","title":"absolute","detail":"d","confidence":0.9}
+]}
+JSON
+EOF
+mkconfig "$TMP/fake_canon.sh"
+out="$(cd "$CANREPO" && MULTI_REVIEW_CONFIG="$TMP/config.json" \
+  bash "$ROOT/bin/multi-review" --diff "$TMP/canon.patch" --no-reconcile --timeout 60 2>&1)"
+f="$(findings_path "$out" | tr -d '\r')"
+ws="$(grep -o 'WORKSPACE=.*' <<<"$out" | cut -d= -f2 | tr -d '\r')"
+if grep -q '### src/c/index.ts' "$ws/prompt.md" 2>/dev/null \
+   && [ "$(jq -r '[.findings[] | "\(.title)=\(.file):\(.on_diff)"] | join(",")' "$f" 2>/dev/null)" \
+   = "top-level b=b/foo.py:true,diff-prefixed=a/foo.py:true,unique suffix=src/b/index.ts:true,ambiguous=index.ts:false,absolute=b/foo.py:true" ]; then
+  ok "finding paths: exact first, longest tail of a full path, ambiguous suffix left alone"
+else bad "finding path resolution: $out $(cat "$f" 2>/dev/null)"; fi
+
+# ---- test 43: a citation whose line holds the evidence stays put, even off the diff ---------
+# Line 2 (unchanged) repeats line 5's text (in the hunk). The reviewer cited 2 and quoted it
+# exactly: that is a pre-existing line, and moving it onto the added twin would post it on new
+# code as introduced. It stays at 2, evidence_ok, off the diff (the review body takes it).
+EV2REPO="$TMP/ev2repo"; mkdir -p "$EV2REPO/src"
+printf 'def a():\n    return result_value\ndef b():\n    step()\n    return result_value\n' > "$EV2REPO/src/app.py"
+git -C "$EV2REPO" init -q
+git -C "$EV2REPO" -c user.name=t -c user.email=t@t add -A
+git -C "$EV2REPO" -c user.name=t -c user.email=t@t commit -qm init
+cat > "$TMP/ev2.patch" <<'EOF'
+diff --git a/src/app.py b/src/app.py
+index 1111111..2222222 100644
+--- a/src/app.py
++++ b/src/app.py
+@@ -3,2 +3,3 @@ def a():
+ def b():
++    step()
+     return result_value
+EOF
+cat > "$TMP/fake_ev2.sh" <<'EOF'
+#!/usr/bin/env bash
+cat > "$1" <<'JSON'
+{"reviewer":"fake","findings":[
+ {"file":"src/app.py","line":2,"side":"RIGHT","severity":"high","category":"bug","title":"repeated","detail":"d","evidence":"return result_value","confidence":0.9}
+]}
+JSON
+EOF
+mkconfig "$TMP/fake_ev2.sh"
+out="$(cd "$EV2REPO" && MULTI_REVIEW_CONFIG="$TMP/config.json" \
+  bash "$ROOT/bin/multi-review" --diff "$TMP/ev2.patch" --no-reconcile --timeout 60 2>&1)"
+f="$(findings_path "$out" | tr -d '\r')"
+if [ "$(jq -r '.findings[] | select(.title=="repeated") | [.line, .evidence_ok, .on_diff, has("relocated_from")] | join(",")' "$f" 2>/dev/null)" = "2,true,false,false" ]; then
+  ok "evidence: a citation whose line holds the evidence is not moved onto an added twin"
+else bad "evidence off-diff twin: $out $(cat "$f" 2>/dev/null)"; fi
+
+# ---- test 44: callers of a DELETED function are pulled into context ------------------------
+# old_api is gone from the post-change file, so only the diff's removed lines name it.
+# web/caller.py shares nothing else with svc/handler.py (other folder, no import of it).
+DFREPO="$TMP/dfrepo"; mkdir -p "$DFREPO/svc" "$DFREPO/web"
+printf 'def keep_me():\n    return 1\n'          > "$DFREPO/svc/handler.py"
+printf 'def run():\n    return old_api()\n'      > "$DFREPO/web/caller.py"
+git -C "$DFREPO" init -q
+git -C "$DFREPO" -c user.name=t -c user.email=t@t add -A
+git -C "$DFREPO" -c user.name=t -c user.email=t@t commit -qm init
+cat > "$TMP/delfn.patch" <<'EOF'
+diff --git a/svc/handler.py b/svc/handler.py
+index 1111111..2222222 100644
+--- a/svc/handler.py
++++ b/svc/handler.py
+@@ -1,4 +1,2 @@
+-def old_api():
+-    return 0
+ def keep_me():
+     return 1
+EOF
+mkconfig "$TMP/fake1.sh"
+out="$(cd "$DFREPO" && MULTI_REVIEW_CONFIG="$TMP/config.json" \
+  bash "$ROOT/bin/multi-review" --diff "$TMP/delfn.patch" --no-reconcile --timeout 60 2>&1)"
+ws="$(grep -o 'WORKSPACE=.*' <<<"$out" | cut -d= -f2 | tr -d '\r')"
+if [ -n "$ws" ] && grep -q '### web/caller.py' "$ws/prompt.md"; then
+  ok "a caller of a deleted function is attached as context (Tier 4)"
+else bad "deleted-function caller: $out"; fi
+
+# ---- test 45: JS/TS `import … from` and `require(…)` attach the imported modules --------
+# Neither import is line-anchored, so only the `from`/`require` rules can catch them — the ones
+# that used GNU `\<`. The modules sit outside web/, so no sibling rule can attach them instead.
+JSREPO="$TMP/jsrepo"; mkdir -p "$JSREPO/web" "$JSREPO/lib" "$JSREPO/util"
+printf "import { helper } from '../lib/helper';\nconst strings = require('../util/strings');\nexport function run() { return helper(strings.x); }\n" > "$JSREPO/web/app.ts"
+printf 'export function helper(v) { return v; }\n' > "$JSREPO/lib/helper.ts"
+printf 'module.exports = { x: 1 };\n'               > "$JSREPO/util/strings.js"
+git -C "$JSREPO" init -q
+git -C "$JSREPO" -c user.name=t -c user.email=t@t add -A
+git -C "$JSREPO" -c user.name=t -c user.email=t@t commit -qm init
+cat > "$TMP/js.patch" <<'EOF'
+diff --git a/web/app.ts b/web/app.ts
+index 1111111..2222222 100644
+--- a/web/app.ts
++++ b/web/app.ts
+@@ -2,2 +2,2 @@ import { helper } from '../lib/helper';
+ const strings = require('../util/strings');
+-export function run() { return helper(strings.y); }
++export function run() { return helper(strings.x); }
+EOF
+mkconfig "$TMP/fake1.sh"
+out="$(cd "$JSREPO" && MULTI_REVIEW_CONFIG="$TMP/config.json" \
+  bash "$ROOT/bin/multi-review" --diff "$TMP/js.patch" --no-reconcile --timeout 60 2>&1)"
+ws="$(grep -o 'WORKSPACE=.*' <<<"$out" | cut -d= -f2 | tr -d '\r')"
+if [ -n "$ws" ] && grep -q '### lib/helper.ts' "$ws/prompt.md" && grep -q '### util/strings.js' "$ws/prompt.md"; then
+  ok "JS/TS import-from and require() attach the imported modules"
+else bad "JS/TS imports: $out"; fi
+
+# ---- test 46: a big deletion can't crowd current names out of the caller search ----------
+# 60 deleted methods sort before zeta_fn, the one current declaration. Under one alphabetical
+# 50-name cap they pushed it out and its caller (web/user.py) was never attached. Dunder names
+# match nearly every file, so web/noise.py (only `__init__`) must stay out.
+CAPREPO="$TMP/caprepo"; mkdir -p "$CAPREPO/svc" "$CAPREPO/web"
+printf 'def zeta_fn():\n    return 1\n'                      > "$CAPREPO/svc/handler.py"
+printf 'def go():\n    return zeta_fn()\n'                   > "$CAPREPO/web/user.py"
+printf 'class N:\n    def __init__(self):\n        pass\n'   > "$CAPREPO/web/noise.py"
+git -C "$CAPREPO" init -q
+git -C "$CAPREPO" -c user.name=t -c user.email=t@t add -A
+git -C "$CAPREPO" -c user.name=t -c user.email=t@t commit -qm init
+{ printf 'diff --git a/svc/handler.py b/svc/handler.py\nindex 1111111..2222222 100644\n--- a/svc/handler.py\n+++ b/svc/handler.py\n@@ -1,124 +1,2 @@\n'
+  printf -- '-def __init__(self):\n-    pass\n'
+  for i in $(seq -w 1 60); do printf -- '-def aaa_%s():\n-    pass\n' "$i"; done
+  printf ' def zeta_fn():\n     return 1\n'; } > "$TMP/cap.patch"
+mkconfig "$TMP/fake1.sh"
+out="$(cd "$CAPREPO" && MULTI_REVIEW_CONFIG="$TMP/config.json" \
+  bash "$ROOT/bin/multi-review" --diff "$TMP/cap.patch" --no-reconcile --timeout 60 2>&1)"
+ws="$(grep -o 'WORKSPACE=.*' <<<"$out" | cut -d= -f2 | tr -d '\r')"
+if [ -n "$ws" ] && grep -q '### web/user.py' "$ws/prompt.md" && ! grep -q '### web/noise.py' "$ws/prompt.md"; then
+  ok "caller search: current names win the cap over deleted ones; dunder names ignored"
+else bad "caller search cap: $out"; fi
+
 echo
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]
