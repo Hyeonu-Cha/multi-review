@@ -1084,15 +1084,16 @@ if [ "$mixed_ok" = 1 ] && grep -q 'skipped 1 finding(s) already posted' <<<"$out
 else bad "post: mixed-side / fingerprint path: $out $(cat "$FAKE_GH_POSTED" 2>/dev/null) // $out2"; fi
 
 # ---- test 42: finding paths resolve exact-first; an ambiguous suffix resolves to nothing ----
-# Real top-level a/ and b/ dirs, and two index.ts files. `b/foo.py` is a path in this repo, not
-# a diff-prefixed `foo.py`; `b/index.ts` names one file; a bare `index.ts` names two, and used
-# to take whichever sorted first (then post there).
+# Real top-level a/ and b/ dirs, a root foo.py, and two index.ts files. `b/foo.py` is a path in
+# this repo, not a diff-prefixed `foo.py`; `b/index.ts` names one file; a bare `index.ts` names
+# two, and used to take whichever sorted first (then post there). An absolute path ends in two
+# changed paths, b/foo.py and foo.py (`b/a/foo.py` likewise): the longer is the file it names.
 CANREPO="$TMP/canrepo"; mkdir -p "$CANREPO/a" "$CANREPO/b" "$CANREPO/src/a" "$CANREPO/src/b"
-for p in a/foo.py b/foo.py src/a/index.ts src/b/index.ts; do printf 'x\ny\n' > "$CANREPO/$p"; done
+for p in foo.py a/foo.py b/foo.py src/a/index.ts src/b/index.ts; do printf 'x\ny\n' > "$CANREPO/$p"; done
 git -C "$CANREPO" init -q
 git -C "$CANREPO" -c user.name=t -c user.email=t@t add -A
 git -C "$CANREPO" -c user.name=t -c user.email=t@t commit -qm init
-for p in a/foo.py b/foo.py src/a/index.ts src/b/index.ts; do
+for p in foo.py a/foo.py b/foo.py src/a/index.ts src/b/index.ts; do
   printf 'diff --git a/%s b/%s\nindex 1111111..2222222 100644\n--- a/%s\n+++ b/%s\n@@ -1,1 +1,2 @@\n x\n+y\n' "$p" "$p" "$p" "$p"
 done > "$TMP/canon.patch"
 cat > "$TMP/fake_canon.sh" <<'EOF'
@@ -1102,7 +1103,8 @@ cat > "$1" <<'JSON'
  {"file":"b/foo.py","line":2,"side":"RIGHT","severity":"high","category":"bug","title":"top-level b","detail":"d","confidence":0.9},
  {"file":"b/a/foo.py","line":2,"side":"RIGHT","severity":"high","category":"bug","title":"diff-prefixed","detail":"d","confidence":0.9},
  {"file":"b/index.ts","line":2,"side":"RIGHT","severity":"high","category":"bug","title":"unique suffix","detail":"d","confidence":0.9},
- {"file":"index.ts","line":2,"side":"RIGHT","severity":"high","category":"bug","title":"ambiguous","detail":"d","confidence":0.9}
+ {"file":"index.ts","line":2,"side":"RIGHT","severity":"high","category":"bug","title":"ambiguous","detail":"d","confidence":0.9},
+ {"file":"C:\\work\\repo\\b\\foo.py","line":2,"side":"RIGHT","severity":"high","category":"bug","title":"absolute","detail":"d","confidence":0.9}
 ]}
 JSON
 EOF
@@ -1111,8 +1113,8 @@ out="$(cd "$CANREPO" && MULTI_REVIEW_CONFIG="$TMP/config.json" \
   bash "$ROOT/bin/multi-review" --diff "$TMP/canon.patch" --no-reconcile --timeout 60 2>&1)"
 f="$(findings_path "$out" | tr -d '\r')"
 if [ "$(jq -r '[.findings[] | "\(.title)=\(.file):\(.on_diff)"] | join(",")' "$f" 2>/dev/null)" \
-   = "top-level b=b/foo.py:true,diff-prefixed=a/foo.py:true,unique suffix=src/b/index.ts:true,ambiguous=index.ts:false" ]; then
-  ok "finding paths: exact first, a/ b/ stripped only as a fallback, ambiguous suffix left alone"
+   = "top-level b=b/foo.py:true,diff-prefixed=a/foo.py:true,unique suffix=src/b/index.ts:true,ambiguous=index.ts:false,absolute=b/foo.py:true" ]; then
+  ok "finding paths: exact first, longest tail of a full path, ambiguous suffix left alone"
 else bad "finding path resolution: $out $(cat "$f" 2>/dev/null)"; fi
 
 # ---- test 43: evidence that also matches off the diff still relocates onto it -------------

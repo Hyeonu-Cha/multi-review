@@ -863,17 +863,21 @@ annotate_findings() {  # annotate_findings <reviewer json>  (rewritten in place)
   changed_json="$(printf '%s\n' "${CHANGED[@]}" | jq -R . | jq -s 'map(select(length > 0))')"
   related_json="$(printf '%s\n' "${RELATED_ATTACHED[@]}" | jq -R . | jq -s 'map(select(length > 0))')"
   before="$(jqr '.findings|length' "$f")"
-  # 1. canonical paths; drop related-file findings. The posting filter's rule: an exact path
-  #    wins, else the ONE file either side is a "/"-suffix of; two candidates is ambiguous and
-  #    resolves to nothing (`index.ts` with src/a/ and src/b/ both changed used to take
-  #    whichever sorted first, and then posted there). The `a/`/`b/` diff prefix is stripped
-  #    only when the path as given matches nothing, so a real top-level `b/` dir still resolves.
+  # 1. canonical paths; drop related-file findings. An exact path wins, else the ONE file either
+  #    side is a "/"-suffix of. Several candidates are ambiguous and resolve to nothing (`index.ts`
+  #    with src/a/ and src/b/ both changed used to take whichever sorted first, and then posted
+  #    there) — unless every one is a tail of the finding's path (an absolute or prefixed path,
+  #    `C:/repo/b/foo.py` against b/foo.py and foo.py): then the longest is the file it names.
+  #    The `a/`/`b/` diff prefix is stripped only when the path as given matches nothing, so a
+  #    real top-level `b/` dir still resolves.
   jqr --argjson changed "$changed_json" --argjson related "$related_json" '
     def norm: gsub("\\\\"; "/") | sub("^\\./"; "");
     def match1($set): . as $q
       | if ($set | index($q)) != null then $q
         else [$set[] | select(. as $s | ($q | endswith("/" + $s)) or ($s | endswith("/" + $q)))]
-          | if length == 1 then .[0] else null end end;
+          | if length == 1 then .[0]
+            elif length > 1 and all(.[]; . as $s | $q | endswith("/" + $s)) then max_by(length)
+            else null end end;
     def canon($set): match1($set) // (sub("^[ab]/"; "") | match1($set));
     .findings |= map(.file |= norm
       | (.file | canon($changed)) as $c
